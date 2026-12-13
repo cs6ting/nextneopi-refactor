@@ -1,0 +1,13 @@
+The optional seeded V/J alignment is a Python adaptation of public seed and
+alignment algorithms from MiLib 2.3.0.
+
+Copyright (c) 2022 MiLaboratories Inc.
+https://repo.maven.apache.org/maven2/com/milaboratory/milib/2.3.0/
+
+The WELL19937c implementation is adapted from Apache Commons Math 3.6.1.
+Copyright 2001-2016 The Apache Software Foundation.
+This product includes software developed at The Apache Software Foundation
+(https://www.apache.org/).
+
+The adapted code is licensed under Apache License, Version 2.0.
+See Apache-2.0.txt in this directory.

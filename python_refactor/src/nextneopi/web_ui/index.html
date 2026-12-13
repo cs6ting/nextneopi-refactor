@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nextNEOpi 工作流控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#overview">
+      <span class="brand-mark" aria-hidden="true">N</span>
+      <span><strong>nextNEOpi</strong><small>工作流控制台</small></span>
+    </a>
+    <nav aria-label="页面导航">
+      <a href="#statistics">管理统计</a>
+      <a href="#runs">运行记录</a>
+    </nav>
+    <div class="sidebar-footer"><span class="dot" aria-hidden="true"></span>本地执行 · Pydra</div>
+  </aside>
+
+  <main id="overview">
+    <header class="topbar"><span>工作流 / 配对 WES</span><span class="mode">DEMO 演示</span></header>
+    <div class="workspace">
+      <section class="hero" aria-labelledby="page-title">
+        <div>
+          <h1 id="page-title">新抗原分析管理</h1>
+          <p>查看各入口的运行、病例报告和候选数量。</p>
+        </div>
+        <a class="primary start-link" href="/">新建分析</a>
+      </section>
+
+      <p id="notice" class="notice" role="status" hidden></p>
+
+      <section id="statistics" aria-labelledby="statistics-title">
+        <h2 id="statistics-title">管理统计</h2>
+        <p class="statistics-note">每次运行按最近一轮汇总，续跑更新原记录。</p>
+        <dl class="metrics stats-metrics" aria-label="运行统计">
+          <div><dt>运行总数</dt><dd id="stat-runs">—</dd></div>
+          <div><dt>成功运行</dt><dd id="stat-succeeded">—</dd></div>
+          <div><dt>进行中</dt><dd id="stat-active">—</dd></div>
+          <div><dt>需查看</dt><dd id="stat-attention">—</dd></div>
+          <div><dt>病例报告</dt><dd id="stat-reports">—</dd></div>
+          <div><dt>候选 / 入选</dt><dd id="stat-candidates">—</dd></div>
+        </dl>
+        <section class="panel trend-panel" aria-labelledby="trend-title">
+          <div class="history-heading">
+            <div><h3 id="trend-title">近 14 天运行趋势</h3><p class="statistics-note">按最近一轮的北京时间统计。点击日期筛选运行记录。</p></div>
+            <button id="clear-day" class="secondary" type="button" hidden>清除日期筛选</button>
+          </div>
+          <div id="run-trend" class="trend-chart" aria-label="按日期和状态统计运行" role="group"></div>
+          <div class="trend-legend"><span data-tone="success">成功</span><span data-tone="active">进行中</span><span data-tone="attention">需查看</span></div>
+        </section>
+        <div class="panel history statistics-breakdown">
+          <table aria-label="按入口统计">
+            <thead><tr><th scope="col">入口</th><th scope="col">运行</th><th scope="col">成功</th><th scope="col">进行中</th><th scope="col">需查看</th><th scope="col">报告</th><th scope="col">候选</th><th scope="col">入选</th></tr></thead>
+            <tbody id="statistics-rows"></tbody>
+          </table>
+          <p id="statistics-empty" class="placeholder" hidden>暂无运行统计。</p>
+        </div>
+      </section>
+
+      <dl class="metrics config-metrics" aria-label="当前运行配置">
+        <div><dt>内置演示病例</dt><dd id="case-count">—</dd><dd id="case-names" class="metric-note"></dd></div>
+        <div><dt>每例任务</dt><dd id="task-count">—</dd><dd id="worker-count" class="metric-note"></dd></div>
+        <div><dt>服务配置</dt><dd id="config-name" class="config-name">—</dd><dd id="manifest-name" class="metric-note"></dd></div>
+      </dl>
+
+      <section id="runs" aria-labelledby="history-title">
+        <div class="history-heading">
+          <h2 id="history-title">运行记录</h2>
+          <div class="history-filters">
+            <label>搜索 <input id="run-search" type="search" placeholder="运行 ID 或病例编号"></label>
+            <label>入口 <select id="entry-filter"><option value="">全部入口</option></select></label>
+            <label>状态 <select id="state-filter"><option value="">全部状态</option><option value="success">成功</option><option value="active">进行中</option><option value="attention">需查看</option></select></label>
+          </div>
+        </div>
+        <p id="history-matches" class="statistics-note" role="status"></p>
+        <div class="panel history">
+          <p id="empty" class="placeholder">正在读取运行记录…</p>
+          <table id="run-table" hidden>
+            <thead><tr><th scope="col">运行 ID</th><th scope="col">入口</th><th scope="col">状态</th><th scope="col">病例</th><th scope="col">候选 / 入选</th><th scope="col">轮次</th><th scope="col">开始时间</th><th scope="col">耗时</th></tr></thead>
+            <tbody id="run-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="detail" class="panel detail" aria-labelledby="detail-title" hidden>
+        <div class="detail-heading">
+          <div><h2 id="detail-title">运行详情</h2><p id="selected-id" class="mono"></p></div>
+          <div class="detail-actions"><span id="selected-state"></span><button id="resume" class="secondary" type="button" hidden>续跑</button></div>
+        </div>
+        <div id="results"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

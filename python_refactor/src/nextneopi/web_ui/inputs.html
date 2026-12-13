@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>论文格式预检 · nextNEOpi</title>
+  <link rel="stylesheet" href="/analysis.css">
+  <script src="/inputs.js" type="module"></script>
+</head>
+<body>
+  <header class="header">
+    <div class="shell header-inner">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true">N</span>nextNEOpi</a>
+      <nav class="header-navigation" aria-label="主导航"><a class="nav-link" id="original-report-link" hidden>原版病例报告</a><a class="nav-link" href="/">返回分析入口</a></nav>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="intro" aria-labelledby="input-title">
+      <h1 id="input-title">论文格式预检</h1>
+      <p>准备配对 WES 或 WGS 样本，生成上游 nextNEOpi 可用的样本清单和参数。</p>
+    </section>
+    <form id="upstream-form" method="post" action="/api/upstream/prepare" enctype="multipart/form-data" class="card intake-form">
+      <h2>上传样本</h2>
+      <p class="muted" id="read-help">网站会根据文件内容识别 FASTQ 或 BAM。同一批次使用一种格式。BAM 和单端 FASTQ 只传主文件，双端 FASTQ 分别上传 R1 和 R2。</p>
+      <div id="dna-roles" class="role-grid" aria-label="配对 DNA 样本"></div>
+      <div class="intake-extra">
+        <label><input type="checkbox" id="with-rna"> 包含肿瘤 RNA</label>
+        <div id="rna-settings" hidden>
+          <div id="rna-role" class="role-grid"></div>
+          <div class="intake-grid">
+            <label class="case-input">RNA 测序协议<select name="rna_protocol" disabled><option value="standard">常规 RNA-seq</option><option value="tag3">3′ tag-seq</option></select></label>
+          </div>
+        </div>
+      </div>
+      <label class="case-input input-hla">已知 HLA 分型文件<input name="hla" type="file"><small class="muted">选填纯文本，每行一个型别，例如 HLA-A*02:01。</small></label>
+      <div class="intake-extra">
+        <h2>样本信息</h2>
+        <div class="intake-grid">
+          <label class="case-input">病例编号<input name="case_id" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" placeholder="例如 patient-01"></label>
+          <label class="case-input">DNA 测序范围<select name="assay" required><option value="" selected disabled>请选择 WES 或 WGS</option><option value="wes">WES 全外显子</option><option value="wgs">WGS 全基因组</option></select></label>
+          <label class="case-input">性别信息<select name="sex"><option value="NA">未提供</option><option value="female">XX / female</option><option value="male">XY / male</option></select></label>
+          <label class="case-input" id="capture-kit" hidden>WES 捕获试剂盒<input name="capture_kit" disabled maxlength="64" placeholder="选填，使用上游配置中的名称"></label>
+        </div>
+      </div>
+      <p class="muted intake-help" id="intake-limit">也可用命令行预检已有的上游 CSV。</p>
+      <div class="submit-row"><button type="submit" class="primary" id="prepare-button">预检并生成清单</button></div>
+      <progress id="prepare-progress" max="100" aria-label="样本上传进度" hidden></progress>
+      <p id="prepare-status" role="status" class="muted"></p>
+      <p id="prepare-error" class="message" role="alert" hidden></p>
+    </form>
+    <section class="card intake-result" id="intake-result" aria-labelledby="prepared-title" hidden>
+      <h2 id="prepared-title" tabindex="-1">输入预检结果</h2>
+      <p id="prepared-status" class="muted"></p>
+      <table class="report-table" aria-label="样本与端型">
+        <thead><tr><th scope="col">样本</th><th scope="col">端型</th><th scope="col">输入组数</th></tr></thead>
+        <tbody id="prepared-rows"></tbody>
+      </table>
+      <div id="prepared-downloads" class="downloads"></div>
+      <p id="prepared-directory" class="muted"></p>
+    </section>
+  </main>
+</body>
+</html>

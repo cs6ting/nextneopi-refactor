@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>肿瘤新抗原分析 · nextNEOpi</title>
+  <link rel="stylesheet" href="/analysis.css">
+  <script src="/analysis.js" type="module"></script>
+</head>
+<body>
+  <header class="header">
+    <div class="shell header-inner">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true">N</span>nextNEOpi</a>
+      <nav class="header-navigation" aria-label="主导航">
+        <a class="nav-link" href="/">新建分析</a>
+        <a class="nav-link" href="/#analysis-history">分析记录</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="input-view">
+      <section class="intro" aria-labelledby="page-title">
+        <span class="demo">演示工作流</span>
+        <h1 id="page-title">肿瘤新抗原分析</h1>
+        <p id="entry-intro">选择测序类型上传样本，或选择一个演示病例。每次分析生成一份独立报告。</p>
+      </section>
+
+      <div id="entry-menu">
+        <a class="card entry-card original-entry" id="original-entry" hidden>
+          <h2>原版病例报告</h2>
+          <p>查看保存的 nextNEOpi 阶段证据和候选短肽。</p>
+          <span id="original-entry-case"></span>
+        </a>
+        <div class="entry-grid">
+          <a class="card entry-card" href="/single">
+            <h2>单端 WES</h2>
+            <p>上传肿瘤 R1 和正常 R1。</p>
+            <span>进入单端上传</span>
+          </a>
+          <a class="card entry-card" href="/paired">
+            <h2>双端 WES</h2>
+            <p>肿瘤和正常样本各上传 R1、R2。</p>
+            <span>进入双端上传</span>
+          </a>
+        </div>
+        <a class="card entry-card upstream-entry" href="/inputs">
+          <h2>论文格式预检</h2>
+          <p>准备 WES / WGS、FASTQ / BAM、肿瘤 RNA 和已知 HLA 输入。</p>
+          <span>生成上游样本清单</span>
+        </a>
+        <section class="card examples" aria-labelledby="examples-title">
+          <h2 id="examples-title">演示病例</h2>
+          <p id="sample-count" class="muted" role="status">正在读取示例样本…</p>
+          <ul id="example-cases" class="example-cases" hidden></ul>
+        </section>
+      </div>
+
+      <section class="card samples entry-form" id="upload-panel" aria-labelledby="samples-title" hidden>
+        <h2 id="samples-title">上传样本</h2>
+        <p class="muted" id="upload-hint">支持 FASTQ、FQ 及 gzip 压缩文件。</p>
+        <form id="sample-upload" method="post" action="/api/runs/upload" enctype="multipart/form-data">
+          <input name="layout" type="hidden" value="single">
+          <label class="case-input">病例编号
+            <input name="case_id" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" placeholder="例如 patient-01">
+          </label>
+          <div class="read-pair">
+            <fieldset class="reads">
+              <legend>肿瘤样本</legend>
+              <label>R1 <input name="tumor_r1" type="file" accept=".fastq,.fq,.fastq.gz,.fq.gz" required></label>
+              <label class="second-read" hidden>R2 <input name="tumor_r2" type="file" accept=".fastq,.fq,.fastq.gz,.fq.gz" required disabled></label>
+            </fieldset>
+            <fieldset class="reads">
+              <legend>正常样本</legend>
+              <label>R1 <input name="normal_r1" type="file" accept=".fastq,.fq,.fastq.gz,.fq.gz" required></label>
+              <label class="second-read" hidden>R2 <input name="normal_r2" type="file" accept=".fastq,.fq,.fastq.gz,.fq.gz" required disabled></label>
+            </fieldset>
+          </div>
+          <div class="submit-row"><button class="primary" id="submit-analysis" type="submit">上传并开始分析</button><a href="/">返回入口</a></div>
+          <progress id="upload-progress" max="100" aria-label="文件上传进度" hidden></progress>
+          <p id="upload-status" class="muted" role="status" hidden></p>
+        </form>
+        <p id="submit-message" class="message" role="status" hidden></p>
+      </section>
+
+      <section class="card entry-form" id="example-panel" aria-labelledby="example-title" hidden>
+        <h2 id="example-title">演示病例</h2>
+        <p id="example-info" class="muted" role="status">正在读取病例…</p>
+        <div class="submit-row"><button class="primary" id="run-demo" type="button" disabled>运行此病例</button><a href="/">返回入口</a></div>
+        <p id="demo-message" class="message" role="status" hidden></p>
+      </section>
+
+      <section class="card history-panel" id="analysis-history" aria-labelledby="history-title">
+        <h2 id="history-title">分析记录</h2>
+        <p class="muted" id="empty-history">此浏览器暂无已提交的分析。</p>
+        <ul id="history-items"></ul>
+      </section>
+    </div>
+
+    <section class="report-screen" id="my-analyses" aria-labelledby="analyses-title" hidden>
+      <header class="report-cover">
+        <div class="results-heading">
+          <div>
+            <span class="demo">演示报告</span>
+            <h1 id="analyses-title" tabindex="-1">肿瘤新抗原分析报告</h1>
+          </div>
+          <a class="download-pdf" id="report-pdf" hidden>下载完整 PDF</a>
+        </div>
+        <div id="analysis-status" class="analysis-status" role="status"></div>
+        <label id="report-version" class="report-version" hidden>报告轮次 <select id="report-attempt"></select></label>
+        <a class="batch-link" id="batch-reports" hidden>本次批次的病例列表</a>
+        <p id="analysis-message" class="message" role="status" hidden></p>
+        <button class="secondary" id="retry-analysis" type="button" hidden>重试分析</button>
+      </header>
+      <div id="analysis-results"></div>
+    </section>
+  </main>
+</body>
+</html>

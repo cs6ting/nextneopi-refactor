@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>原版病例报告 · nextNEOpi</title>
+  <link rel="stylesheet" href="/analysis.css">
+  <script src="/original.js" type="module"></script>
+</head>
+<body>
+  <header class="header">
+    <div class="shell header-inner">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true">N</span>nextNEOpi</a>
+      <nav class="header-navigation" aria-label="主导航"><a class="nav-link" href="/inputs">样本预检</a><a class="nav-link" href="/">分析入口</a></nav>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="intro">
+      <h1 id="original-title">原版病例报告</h1>
+      <p id="original-source">正在读取 nextNEOpi 原版输出…</p>
+    </section>
+    <p id="original-error" role="alert" class="message" hidden></p>
+    <div id="original-report" class="original-report" hidden>
+      <nav class="original-nav" aria-label="报告目录">
+        <a href="#original-overview">报告摘要</a>
+        <a href="#original-stages">阶段证据</a>
+        <a href="#original-candidates">候选明细</a>
+        <a id="original-json" download>下载摘要 JSON</a>
+        <button class="secondary" id="original-print" type="button">打印或保存 PDF</button>
+      </nav>
+      <section class="card" id="original-overview">
+        <h2>报告摘要</h2>
+        <div id="original-metrics" class="original-metrics"></div>
+        <div id="original-branches" class="original-branches"></div>
+      </section>
+      <section class="card" id="original-stages">
+        <h2>阶段证据</h2>
+        <p id="original-trace-note" class="muted"></p>
+        <div id="original-evidence" class="original-metrics"></div>
+        <div id="original-tasks" class="original-table-wrap"></div>
+      </section>
+      <section class="card" id="original-candidates">
+        <h2>候选明细</h2>
+        <form class="candidate-controls" id="original-search">
+          <label>结果分支 <select id="original-branch"></select></label>
+          <label>候选范围 <select id="original-kind"></select></label>
+          <label>搜索 <input id="original-query" type="search" maxlength="100" placeholder="基因、短肽或 HLA"></label>
+          <button type="submit" class="secondary">搜索</button>
+          <a id="original-tsv" download>下载原始 TSV</a>
+        </form>
+        <p id="original-count" class="muted" role="status"></p>
+        <div id="original-rows" class="original-table-wrap" tabindex="0" role="region" aria-label="候选明细表"></div>
+        <div class="original-pagination">
+          <button id="original-prev" class="secondary" type="button" disabled>上一页</button>
+          <button id="original-next" class="secondary" type="button" disabled>下一页</button>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
