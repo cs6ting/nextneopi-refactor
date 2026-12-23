@@ -1,11 +1,14 @@
-import { el, div, p, strong, tiny, btn, link, disclosure, icon, resolveIcons, inspector, methodCard, search, matches } from "/review-panels.js";
+(() => {
+"use strict";
+const { el, div, p, strong, tiny, btn, link, disclosure, icon, resolveIcons, inspector, methodCard, search, matches } = WorkbenchUI;
 
 const $ = id => document.getElementById(id);
 const main = $("main");
-const params = new URLSearchParams(location.search);
+const snapshot = $("snapshot") ? JSON.parse($("snapshot").textContent) : null;
+let params;
 const base = "/workbench";
 const url = id => base + "?session=" + id;
-const names = {home:"项目概览",results:"准确性验收",time:"模块提速",timeline:"复测甘特图",tasks:"流程任务图",agent:"智能体查证",review:"复核助手",methods:"方法库",memory:"记忆库",sessions:"复核记录"};
+const names = {home:"汇报概览",history:"历史耗时",results:"准确性明细",time:"优化复测",timeline:"复测甘特图",tasks:"任务依赖",agent:"查证记录",review:"复核助手",methods:"方法库",memory:"记忆库",sessions:"复核记录"};
 const stages = {scope:"识别任务",plan:"编排 Agent",rules:"核对验收条件",receipts:"调用记忆",assessment:"验收 Agent",result:"汇总与复核"};
 const statuses = {working:"进行中",pausing:"正在暂停",confirm:"待确认",paused:"已暂停",done:"已完成",failed:"需重试"};
 const date = value => new Date(value).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
@@ -43,6 +46,8 @@ function renderTemplate(id) {
   resolveIcons(main);
 }
 function heading(page) {
+  const tools=$("extra-tools");
+  tools.open=!!tools.querySelector('[data-page="'+page+'"]');
   $("page").textContent=names[page] || names.home;
   document.title=$("page").textContent+" · "+(data.project || "nextNEOpi");
   document.querySelectorAll("[data-page]").forEach(a=>{
@@ -237,7 +242,7 @@ function edit(job,goal,scope,configured=true) {
   document.body.classList.remove("inspect-open","session");
   history.pushState(null,"",base+"?view=review");
   heading("review");
-  review();
+  start();
 }
 function describe(text) {
   const body=el("p","description");
@@ -463,7 +468,6 @@ function session(job){
 }
 
 const results = base+"?view=results";
-const latest = () => rows().map(t=>t.comparison.date).filter(Boolean).sort().at(-1);
 function findTask() {
   const form=el("form","lookup");
   const input=el("input");
@@ -476,88 +480,102 @@ function findTask() {
   form.onsubmit=e=>{
     e.preventDefault();
     const q=input.value.trim();
-    const t=rows().find(t=>t.task===q || t.number===Number(q));
-    location.assign(results+(t?"&task="+encodeURIComponent(t.task):q?"&q="+encodeURIComponent(q):""));
+    const t=rows().find(t=>t.number===Number(q));
+    navigate(results+(t?"&task="+encodeURIComponent(t.task):q?"&q="+encodeURIComponent(q):""));
   };
   return form;
 }
-function summaryCard(title,number,description,href,symbol,tone="") {
-  const a=link("",href,"overview-link "+tone);
-  a.append(div("between",div("overview-label",icon(symbol),title),icon("chevron")),
-           strong(number),p(description));
-  return a;
-}
-function mmss(value) {
-  const sec=Math.round(value);
-  return [Math.floor(sec/60),sec%60].map(v=>String(v).padStart(2,"0")).join(":");
-}
 function overview() {
-  const list=rows(), counts=key=>list.filter(t=>t.comparison.accuracy_verdict===key).length;
-  const units=data.tests || [];
-  const passed=units.filter(t=>t.speedup>1).length;
-  const day=data.observed.slice(0,10), snap=data.benchmarks;
-  const intro=div("between overview-title",div("",el("h1","","项目概览"),
-        p("工作台 "+data.workbench+"　·　最近复核 "+data.date,"muted")),findTask());
-  const cards=div("overview-grid",
-    summaryCard("准确性通过",counts("通过")+" / "+list.length+" 项","查看逐项结果与差异备注",results,"shield"),
-    summaryCard("证据有限",counts("证据有限")+" 项","查看缺少的文件或验证条件",results+"&accuracy=limited","files","attention"),
-    summaryCard("模块复测提速",passed+" / "+units.length+" 组","同一输入，比较优化前后",results+"&mode=time","clock"));
-  const wall=link("",results+"&mode=timeline","wall-link");
-  wall.append(icon("branch"),strong("复测甘特图"),el("span","",day+" 模块复测的实际起止时间"),icon("chevron"));
-  const box=div("collection overview",intro,cards);
-  if(snap?.rows?.length){
-    const body=el("tbody");
-    for(const r of snap.rows){
-      const ratio=r.before/r.after;
-      const bar=el("progress");
-      bar.max=Math.max(...snap.rows.map(x=>x.before/x.after));
-      bar.value=ratio;
-      bar.setAttribute("aria-label","提速 "+ratio.toFixed(2)+" 倍");
-      const name=link(r.label,results+"&task="+encodeURIComponent(r.task),"bench-link");
-      const note=disclosure("结果一致",p(r.check),tiny("基准 "+r.baseline+" · 合入 "+r.release));
-      body.append(el("tr","",el("th","",name,tiny(r.range)),el("td","",mmss(r.before)),
-        el("td","",strong(mmss(r.after))),el("td","",div("ratio-cell",bar,strong(ratio.toFixed(2)+"×"))),
-        el("td","",note)));
-    }
-    const table=el("table","bench-table",el("thead","",el("tr","",...["模块与范围","优化前","优化后","加速比","输出核对"].map(s=>el("th","",s)))),body);
-    const section=el("section","bench-section",
-      div("between",el("h2","","最新单模块加速"),tiny(snap.date+"　·　分:秒")),
-      p("同一病例全量输入，比较重构版优化前后。点击模块看验收依据，展开「结果一致」看核对范围。","muted"),
-      div("bench-wrap",table));
-    section.id="benchmarks";
-    box.append(section);
+  const list=rows(), units=data.tests || [];
+  const valid=list.filter(t=>t.verified);
+  const exact=valid.filter(t=>t.comparison.accuracy==="一致").length;
+  const missing=list.filter(t=>t.comparison.accuracy_verdict==="证据有限");
+  const fail=list.length-valid.length-missing.length;
+  const intro=div("between overview-title",div("",el("h1","",(data.project||"项目")+" 历史结果"),
+    p((data.history?"整例结束 "+data.history.date+"　·　":"")+"复核截至 "+data.date,"muted")),findTask());
+  const groups=[
+    ["exact","核对一致",exact],["diff","有差异，已通过",valid.length-exact],
+    ["limited","待补证据",missing.length],["fail","未通过",fail]
+  ].filter(g=>g[2]);
+  const meter=div("coverage-bar"),legend=div("coverage-key");
+  meter.setAttribute("aria-hidden","true");
+  for(const [key,name,count] of groups){
+    for(let i=0;i<count;i++)meter.append(el("span","segment "+key));
+    const a=link("",results+"&accuracy="+key,"key "+key);
+    a.append(el("i"),name,strong(count+" 项"));legend.append(a);
   }
-  box.append(wall);
+  const title=div("between report-heading",
+    el("h2","",icon("shield"),"准确性",tiny("重构新版与老师版对比")),
+    link("查看全部明细 →",results,"text"));
+  const score=div("coverage",div("numeral",strong(valid.length+""),
+    el("span","","/ "+list.length+" 项通过")),meter,legend);
+  const aside=div("gaps",div("between",strong(missing.length+" 项待补证据"),
+    link("查看原因 →",results+"&accuracy=limited","text")));
+  const gaps=new Map();
+  for(const row of missing){
+    const kind=row.comparison.accuracy_gap?.kind || "其他";
+    gaps.set(kind,(gaps.get(kind)||0)+1);
+  }
+  const reasons={"原始输入":"缺老师的原始文件或校验值","剪接阳性样本":"缺有阳性结果的剪接样本"};
+  for(const [kind,n] of gaps){
+    const line=link("",results+"&accuracy=limited&gap="+encodeURIComponent(kind),"gap-link");
+    line.append(strong(n+" 项"),el("span","",reasons[kind]||kind),icon("chevron"));aside.append(line);
+  }
+  const accuracy=el("section","report-panel",title,div("overview-breakdown",score,missing.length?aside:null));
+  const box=div("collection overview",intro,accuracy);
+  const h=data.history;
+  if(h){
+    const top=div("between report-heading",el("h2","",icon("clock"),"历史整例耗时",tiny("时 · 分 · 秒")),link("查看对照 →",results+"&mode=history","text"));
+    const panel=el("section","report-panel",top,WorkbenchResults.clocks(h));
+    const output=list.find(t=>t.task==="sample_report");
+    const decision=output?link("",results+"&task="+output.task,"decision"):null;
+    if(decision)decision.append(icon("files"),strong("最终汇总"),el("span","",output.comparison.evidence),icon("chevron"));
+    const items=div("highlights");
+    const mix=Object.entries(h.clones);
+    const hla=list.filter(t=>t.task.startsWith("hla"));
+    if(mix.length){
+      const n=mix.reduce((sum,[,v])=>sum+v.full35,0);
+      const files=mix.reduce((sum,[,v])=>sum+v.matched_files,0);
+      const row=link("",results+"&q=mixcr","summary-row");
+      row.append(strong("MiXCR"),el("span","",mix.length+" 路复测，"+n.toLocaleString("en-US")+" 个克隆的 35 列一致，"+files+" 份文件逐字节相同。"),icon("chevron"));
+      items.append(row);
+    }
+    if(hla.length){
+      const row=link("",results+"&q=hla","summary-row");
+      const note=hla.find(t=>t.task==="hla")?.comparison.evidence||"";
+      row.append(strong("HLA"),el("span","",hla.filter(t=>t.verified).length+" / "+hla.length+" 项通过。汇总"+note+"分型明细保留微差说明。"),icon("chevron"));items.append(row);
+    }
+    const ratios=units.map(r=>r.speedup);
+    if(units.length){
+      const row=link("",results+"&mode=time","summary-row");
+      row.append(strong("优化复测"),el("span","",units.length+" 组重构版优化前后对照，提速 "+Math.min(...ratios).toFixed(2)+"～"+Math.max(...ratios).toFixed(2)+" 倍。"),icon("chevron"));items.append(row);
+    }
+    const highlights=el("section","report-panel highlights",el("h2","","重点结果"),items);
+    box.replaceChildren(intro,...(decision?[decision]:[]),accuracy,div("summary-pair",panel,highlights));
+    const info=div("archive-foot",icon("book"),p("本例按任务汇总历史整例与后续复测。RNA 嵌合比对的历史记录来自结果重放，IGS 使用老师保留的输入独立复算。"));
+    box.append(info);
+    main.replaceChildren(box);
+    return;
+  }
+
+  if(units.length) {
+    const faster=units.filter(t=>t.speedup>1).length;
+    const summary=faster===units.length ? units.length+" 组复测均提速" : units.length+" 组复测中 "+faster+" 组提速";
+    const stats=el("section","report-panel timing-panel",
+      div("between report-heading",el("h2","",icon("clock"),"耗时",tiny("重构版优化前后对比")),link("查看耗时明细 →",results+"&mode=time","text")),
+      div("speed-line",strong(summary),p("同一病例、相同输入。计时范围有重叠，无法相加得到全流程耗时。","muted")),
+      WorkbenchResults.timingTable(units,false));
+    stats.id="benchmarks";
+    box.append(stats);
+  }
   main.replaceChildren(box);
   if(location.hash==="#benchmarks")$("benchmarks")?.scrollIntoView();
 }
-function review(){
-  if(desk.live && desk.available) return start();
-  const list=rows().filter(t=>t.comparison.accuracy_verdict!=="通过");
-  const box=div("collection overview",el("h1","","待核任务"),
-    p("输入任务名查询结果，或点击下面的项目查看待补证据。当前仅查询已验收的记录。","muted"),
-    findTask(),el("h2","","共 "+list.length+" 项"));
-  for(const t of list){
-    const a=link("",results+"&task="+encodeURIComponent(t.task),"review-row");
-    a.append(strong(t.number+"　"+t.label),p(t.comparison.accuracy_gap?.needed||t.comparison.detail),icon("chevron"));
-    box.append(a);
-  }
-  main.replaceChildren(box);
-}
-async function init() {
-  [data,desk]=await Promise.all([api("/library"),api()]);
-  const project=data.project || "nextNEOpi";
-  for(const node of document.querySelectorAll("[data-project]"))node.textContent=project;
-  $("project-initials").textContent=project.slice(0,2).toUpperCase();
-  const key=params.get("session");
-  const page=params.get("view");
+
+async function renderPage(){
+  params=new URLSearchParams(location.protocol==="file:"?location.hash.slice(1):location.search);
+  const key=params.get("session"), page=params.get("view");
   const live=desk.live && desk.available;
-  document.querySelector('[data-page="memory"]').hidden=!live;
-  if(!live){
-    names.review="待核任务";
-    const nav=document.querySelector('[data-page="review"]');
-    nav.replaceChildren(icon("search"),names.review);
-  }
   if(key && !live) {
     const task=params.get("task");
     location.replace(results+(task?"&task="+encodeURIComponent(task):""));
@@ -568,13 +586,18 @@ async function init() {
     return session(await api("/"+key));
   }
   if(page==="results" || (!page && params.has("task"))){
-    const {renderResults}=await import("/workbench-results.js");
-    await renderResults(main,params,data);
-    const selected=new URL(location.href).searchParams.get("mode");
-    heading(["time","timeline","tasks","agent"].includes(selected)?selected:"results");
+    await WorkbenchResults.renderResults(main,params,data,navigate,snapshot?.trials);
+    const selected=params.get("mode");
+    heading(["time","timeline","history","tasks","agent"].includes(selected)?selected:"results");
     return;
   }
-  if(page==="review"){ heading(page);return review(); }
+  if(page==="review"){
+    if(!live){
+      history.replaceState(null,"",WorkbenchUI.pageAddress(results+"&accuracy=limited"));
+      return renderPage();
+    }
+    heading(page);return start();
+  }
   if(page==="methods" || (live && ["memory","sessions"].includes(page))){
     heading(page);return collection(page);
   }
@@ -582,5 +605,61 @@ async function init() {
   overview();
 }
 
-window.addEventListener("popstate",()=>location.reload());
-init().catch(e=>{main.replaceChildren(div("collection",el("h2","","当前记录暂时无法打开"),p(e.message),link("返回科研工作台",base,"text")));});
+function showFailure(e){
+  main.replaceChildren(div("collection",el("h2","","当前记录暂时无法打开"),p(e.message),
+    btn("重新加载","secondary",()=>location.reload())));
+}
+
+// Only the read-only viewer reuses a snapshot. The live review console still owns its sessions.
+function navigate(target,replace=false){
+  if(!snapshot)return location.assign(target);
+  if(!replace){
+    history.replaceState({scroll:scrollY},"",location.href);
+    history.pushState(null,"",WorkbenchUI.pageAddress(target));
+  }
+  menu(false);
+  renderPage().then(()=>{
+    if(location.hash!=="#benchmarks")window.scrollTo(0,replace?history.state?.scroll||0:0);
+    const title=main.querySelector("h1");
+    if(title){title.tabIndex=-1;title.focus({preventScroll:true});}
+  }).catch(showFailure);
+}
+
+async function init(){
+  if(snapshot){
+    data=snapshot.library;
+    desk={live:false,available:false,recent:[]};
+    history.scrollRestoration="manual";
+    document.addEventListener("click",e=>{
+      if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+      const a=e.target.closest("a[href]");
+      if(!a||a.target||a.hasAttribute("download"))return;
+      const dest=new URL(a.href);
+      if(dest.origin!==location.origin||dest.pathname!==base||dest.searchParams.has("session"))return;
+      e.preventDefault();
+      navigate(dest.href);
+    });
+    window.addEventListener("popstate",()=>navigate(location.href,true));
+  }else{
+    [data,desk]=await Promise.all([api("/library"),api()]);
+    window.addEventListener("popstate",()=>location.reload());
+  }
+  const project=data.project || "nextNEOpi";
+  document.querySelector('[data-page="history"]').hidden=!data.history;
+  if(snapshot){
+    $("extra-tools").hidden=true;
+    $("rail").querySelector("footer small").textContent="单病例 · 历史存档";
+    document.querySelector(".top .right").textContent=location.protocol==="file:"?"离线存档 · "+data.date:"历史结果 · 只读";
+  }
+  for(const node of document.querySelectorAll("[data-project]"))node.textContent=project;
+  $("project-initials").textContent=project.slice(0,2).toUpperCase();
+  const live=desk.live && desk.available;
+  document.querySelector('[data-page="memory"]').hidden=!live;
+  if(!live){
+    names.review="待补证据";
+    document.querySelector('[data-page="review"]').hidden=true;
+  }
+  await renderPage();
+}
+init().catch(showFailure);
+})();

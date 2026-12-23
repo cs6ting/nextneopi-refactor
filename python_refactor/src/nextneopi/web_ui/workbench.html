@@ -3,14 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="data:,">
   <title>科研工作台 · nextNEOpi</title>
+  <!-- viewer assets -->
   <link rel="preload" as="fetch" crossorigin href="/api/desk/library">
   <link rel="preload" as="fetch" crossorigin href="/api/desk">
-  <link rel="modulepreload" href="/review-panels.js">
-  <link rel="modulepreload" href="/workbench-results.js">
   <script defer src="./workbench-entry.js"></script>
   <link rel="stylesheet" href="/workbench.css">
-  <script type="module" src="/workbench.js"></script>
+  <script defer src="/review-panels.js"></script>
+  <script defer src="/workbench-results.js"></script>
+  <script defer src="/workbench.js"></script>
+  <!-- end viewer assets -->
 </head>
 <body>
   <aside id="rail">
@@ -23,16 +26,19 @@
       nextNEOpi
     </a>
     <nav aria-label="工作区">
-      <a data-page="home" href="/workbench"><i data-icon="grid"></i>项目概览</a>
-      <a data-page="results" href="/workbench?view=results"><i data-icon="shield"></i>准确性验收</a>
-      <a data-page="time" href="/workbench?view=results&amp;mode=time"><i data-icon="clock"></i>模块提速</a>
-      <a data-page="timeline" href="/workbench?view=results&amp;mode=timeline"><i data-icon="branch"></i>复测甘特图</a>
-      <a data-page="tasks" href="/workbench?view=results&amp;mode=tasks"><i data-icon="branch"></i>流程任务图</a>
-      <a data-page="agent" href="/workbench?view=results&amp;mode=agent&amp;task=reference"><i data-icon="shield"></i>智能体查证</a>
-      <div class="nav-section">复核工具</div>
-      <a data-page="review" href="/workbench?view=review"><i data-icon="search"></i>复核助手</a>
-      <a data-page="methods" href="/workbench?view=methods"><i data-icon="book"></i>方法库</a>
-      <a data-page="memory" hidden href="/workbench?view=memory"><i data-icon="layers"></i>记忆库</a>
+      <a data-page="home" href="/workbench"><i data-icon="grid"></i>汇报概览</a>
+      <a data-page="results" href="/workbench?view=results"><i data-icon="shield"></i>准确性明细</a>
+      <a data-page="history" href="/workbench?view=results&amp;mode=history"><i data-icon="clock"></i>历史耗时</a>
+      <a data-page="time" href="/workbench?view=results&amp;mode=time"><i data-icon="cpu"></i>优化复测</a>
+      <a data-page="timeline" href="/workbench?view=results&amp;mode=timeline"><i data-icon="layers"></i>复测甘特图</a>
+      <details id="extra-tools">
+        <summary>流程与复核资料<i data-icon="down"></i></summary>
+        <a data-page="tasks" href="/workbench?view=results&amp;mode=tasks"><i data-icon="branch"></i>任务依赖</a>
+        <a data-page="agent" href="/workbench?view=results&amp;mode=agent"><i data-icon="shield"></i>查证记录</a>
+        <a data-page="review" href="/workbench?view=review"><i data-icon="search"></i>复核助手</a>
+        <a data-page="methods" href="/workbench?view=methods"><i data-icon="book"></i>方法库</a>
+        <a data-page="memory" hidden href="/workbench?view=memory"><i data-icon="layers"></i>记忆库</a>
+      </details>
     </nav>
     <div id="rail-content"></div>
     <footer>
@@ -44,10 +50,10 @@
     <header class="top">
       <button aria-label="主菜单" aria-expanded="false" aria-controls="rail" id="menu"><i data-icon="menu"></i></button>
       <a href="/workbench" data-project>nextNEOpi</a><i data-icon="chevron"></i><strong id="page">科研工作台</strong>
-      <span class="right"><i data-icon="shield"></i>重构新版<span> · 只读验收</span></span>
+      <span class="right"><i data-icon="shield"></i>重构新版<span> · 只读</span></span>
     </header>
     <div id="alert" role="alert" hidden></div>
-    <main id="main"><p class="loading" role="status">正在加载最新验收结果… <a class="inline-ref" href="http://127.0.0.1:8765/workbench">进入工作台</a></p></main>
+    <main id="main"><p class="loading" role="status">正在加载验收数据…</p></main>
   </div>
   <template id="start">
     <div class="start">

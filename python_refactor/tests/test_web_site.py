@@ -1,5 +1,6 @@
 """Anonymous fixtures for the standalone, read-only workbench."""
 import http.client
+import json
 import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -40,6 +41,25 @@ class ViewerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             site.validate(bundle)
 
+    def test_single_request_viewer(self):
+        bundle = report()
+        project = "</script><script>alert(1)</script>"
+        bundle["library"]["project"] = project
+        files = site.assets(bundle)
+        html = files["/workbench"][0].decode()
+        self.assertNotIn(project, html)
+        payload = html.split('id="snapshot" type="application/json">')[1].split("</script>")[0]
+        self.assertEqual(json.loads(payload), {"library": bundle["library"], "trials": bundle["trials"]})
+        self.assertNotIn('rel="preload"', html)
+        self.assertNotIn('src="/workbench.js"', html)
+        for name in site.VIEWER_SCRIPTS:
+            self.assertEqual(html.count('data-source="' + name + '"'), 1)
+        policy = site.inline_policy(files)
+        self.assertEqual(policy.count("sha256-"), len(site.VIEWER_SCRIPTS) + 1)
+        self.assertNotIn("unsafe-inline", policy)
+        bundle["library"]["project"] = "changed"
+        self.assertEqual(site.inline_policy(site.assets(bundle)), policy)
+
     def test_only_reads(self):
         with site.ThreadingHTTPServer(("127.0.0.1", 0), site.Viewer) as server:
             server.pages = site.assets(report())
@@ -57,6 +77,9 @@ class ViewerTests(unittest.TestCase):
                     c.request(method, path)
                     response = c.getresponse()
                     self.assertEqual(response.status, status, path)
+                    if path == "/workbench":
+                        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                        self.assertEqual(response.getheader("Content-Security-Policy"), site.inline_policy(server.pages))
                     response.read()
                     c.close()
             finally:

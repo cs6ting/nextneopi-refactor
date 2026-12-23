@@ -1,26 +1,28 @@
+const WorkbenchUI = (() => {
+"use strict";
 // All model and archive strings are inserted as text, including reasons and repository names.
-export function el(tag, cls, ...children) {
+function el(tag, cls, ...children) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
   node.append(...children.filter(x => x !== undefined && x !== null && x !== false));
   return node;
 }
-export const div = (cls, ...kids) => el("div", cls, ...kids);
-export const p = (s, cls) => el("p", cls, s);
-export const strong = s => el("strong", "", s);
-export const tiny = s => el("small", "", s);
-export function btn(content, cls, fn) {
+const div = (cls, ...kids) => el("div", cls, ...kids);
+const p = (s, cls) => el("p", cls, s);
+const strong = s => el("strong", "", s);
+const tiny = s => el("small", "", s);
+function btn(content, cls, fn) {
   const button = el("button", cls, content);
   button.type = "button";
   button.addEventListener("click", fn);
   return button;
 }
-export function link(text, href, cls) {
+function link(text, href, cls) {
   const a = el("a", cls, text);
   a.href = href;
   return a;
 }
-export function disclosure(title, ...children) {
+function disclosure(title, ...children) {
   return el("details", "more", el("summary", "", title), ...children);
 }
 const symbols = {
@@ -39,7 +41,7 @@ const symbols = {
   panel:"M3 4h18v16H3zM13 4v16", spark:"m10 4 2.4 6.6L19 13l-6.6 2.4L10 22l-2.4-6.6L1 13l6.6-2.4zM19 2v6m-3-3h6",
   search:"M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6", pause:"M8 5v14M16 5v14",
 };
-export function icon(name) {
+function icon(name) {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox","0 0 24 24");
@@ -50,10 +52,10 @@ export function icon(name) {
   svg.append(path);
   return svg;
 }
-export function resolveIcons(root) {
+function resolveIcons(root) {
   root.querySelectorAll("[data-icon]").forEach(n => n.replaceWith(icon(n.dataset.icon)));
 }
-export function search(placeholder, change) {
+function search(placeholder, change) {
   const input = el("input");
   input.placeholder = placeholder;
   input.type = "search";
@@ -63,19 +65,19 @@ export function search(placeholder, change) {
 }
 
 const badge = (s, tone = "") => el("span","badge " + tone, s);
-export function resultBadge(result) {
+function resultBadge(result) {
   const verdict = result.accuracy_verdict;
   const node = badge(verdict,{"通过":"good","未通过":"fail","证据有限":"hold"}[verdict]);
   node.setAttribute("aria-label","准确性"+verdict);
   return node;
 }
-export function matches(row, value) {
+function matches(row, value) {
   return [row.label, row.task, row.id, row.stage, "#" + row.number, String(row.number)].some(s => s.toLowerCase().includes(value));
 }
-export function methodCard(data, t, plan) {
+function methodCard(data, t, plan) {
   const chosen = plan?.choices[t.id];
-  const card = div("method-note", el("h3", "", "这次怎样查证"),
-    p(plan ? data.strategies[plan.strategy] : "编排完成后显示本次验收策略。"),
+  const card = div("method-note", el("h3", "", plan ? "这次怎样查证" : "核对方法"),
+    p(plan ? data.strategies[plan.strategy] : t.comparison.evidence),
     chosen && p(chosen.why, "muted"),
     plan && disclosure("查看另外两种验收策略", ...Object.entries(data.strategies)
       .filter(([key])=>key!==plan.strategy).map(([,value])=>p(value))));
@@ -212,7 +214,7 @@ function mapView(data, job, view, open) {
   refresh();
   return div("stack",selector,filter,map, list);
 }
-export function inspector(data, job, view, open) {
+function inspector(data, job, view, open) {
   const tabs = document.querySelector(".tabs"), panel = document.querySelector(".panel-content");
   tabs.replaceChildren();
   for (const [id,label] of [["map","任务图"],["methods","方法"],["memory","记忆"],["evidence","验收依据"]]) {
@@ -236,3 +238,11 @@ export function inspector(data, job, view, open) {
     view.tab === "methods" ? methodCard(data,row,job.plan) : evidence(data,job,row);
   panel.replaceChildren(select,div("node-info",tiny(row.task),tiny(row.stage)),contents);
 }
+
+// A saved private report uses a fragment so the same file works without a server.
+function pageAddress(target){
+  if(location.protocol!=="file:")return target;
+  return "#"+new URL(target,location.href).search;
+}
+return {pageAddress, el, div, p, strong, tiny, btn, link, disclosure, icon, resolveIcons, inspector, methodCard, search, matches, resultBadge};
+})();

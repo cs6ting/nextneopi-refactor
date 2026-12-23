@@ -1,5 +1,6 @@
 """Read-only viewer for a verified workbench export. Python standard library only."""
 import argparse
+from base64 import b64encode
 import csv
 import gzip
 import hashlib
@@ -122,6 +123,38 @@ def validate(bundle):
         raise ValueError("Unknown trial reference")
 
 
+VIEWER_SCRIPTS = ("review-panels.js", "workbench-results.js", "workbench.js")
+
+
+def inline_policy(files):
+    """Authorize only the exact code distributed in this build, never the report data."""
+    def digest(name):
+        digest = hashlib.sha256(files["/" + name][0]).digest()
+        return "'sha256-" + b64encode(digest).decode("ascii") + "'"
+    return ("default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
+            "img-src 'self' data:; style-src " + digest("workbench.css") + "; script-src " +
+            " ".join(map(digest, VIEWER_SCRIPTS)))
+
+
+def standalone(files):
+    """One compressed response for the high-latency private connection."""
+    html = files["/workbench"][0]
+    head, assets = html.split(b"<!-- viewer assets -->")
+    _, rest = assets.split(b"<!-- end viewer assets -->")
+    css = files["/workbench.css"][0]
+    scripts = []
+    for name in VIEWER_SCRIPTS:
+        code = files["/" + name][0]
+        if b"</script" in code.lower() or b"</style" in css.lower():
+            raise ValueError("Unsafe inline asset")
+        scripts.append(b'<script data-source="' + name.encode() + b'">' + code + b'</script>')
+    # The JSON is a non-executable data block. No archived text may terminate it.
+    payload = b'{"library":' + files["/api/desk/library"][0] + b',"trials":' + files["/api/current/trials"][0] + b'}'
+    snapshot = b'<script id="snapshot" type="application/json">' + payload.replace(b"<", b"\\u003c") + b'</script>'
+    body, end = rest.split(b"</body>")
+    return head + b"<style>" + css + b"</style>" + body + snapshot + b"".join(scripts) + b"</body>" + end
+
+
 def assets(bundle):
     validate(bundle)
     current = bundle["current"]
@@ -137,6 +170,7 @@ def assets(bundle):
         route = "/workbench" if file == "workbench.html" else "/" + file
         mime = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}[Path(file).suffix]
         pages[route] = ((UI / file).read_bytes(), mime)
+    pages["/workbench"] = (standalone(pages), "text/html")
     return pages
 
 
@@ -155,7 +189,8 @@ class Viewer(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy", inline_policy(self.server.pages)
+                         if mime == "text/html" else "default-src 'none'; frame-ancestors 'none'")
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
