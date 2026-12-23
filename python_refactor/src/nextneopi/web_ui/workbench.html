@@ -25,35 +25,41 @@
       </svg>
       nextNEOpi
     </a>
-    <nav aria-label="工作区">
-      <a data-page="home" href="/workbench"><i data-icon="grid"></i>汇报概览</a>
+    <div id="research-menu">
+      <a class="new primary" href="/workbench" id="new-review"><i data-icon="plus"></i>新建任务</a>
+      <nav aria-label="科研工作台菜单">
+        <a data-page="review" href="/workbench"><i data-icon="grid"></i>科研工作台</a>
+        <a data-page="projects" href="/workbench?view=projects"><i data-icon="folder"></i>项目管理</a>
+        <a data-page="sessions" href="/workbench?view=sessions"><i data-icon="clock"></i>复核记录</a>
+        <a data-page="methods" href="/workbench?view=methods"><i data-icon="book"></i>方法库</a>
+        <a data-page="memory" href="/workbench?view=memory"><i data-icon="layers"></i>记忆库</a>
+      </nav>
+      <div id="rail-content"></div>
+    </div>
+    <nav id="history-menu" aria-label="历史结果菜单" hidden>
+      <a data-page="home" href="/workbench?view=history"><i data-icon="grid"></i>汇报概览</a>
       <a data-page="results" href="/workbench?view=results"><i data-icon="shield"></i>准确性明细</a>
       <a data-page="history" href="/workbench?view=results&amp;mode=history"><i data-icon="clock"></i>历史耗时</a>
       <a data-page="time" href="/workbench?view=results&amp;mode=time"><i data-icon="cpu"></i>优化复测</a>
       <a data-page="timeline" href="/workbench?view=results&amp;mode=timeline"><i data-icon="layers"></i>复测甘特图</a>
-      <details id="extra-tools">
-        <summary>流程与复核资料<i data-icon="down"></i></summary>
-        <a data-page="tasks" href="/workbench?view=results&amp;mode=tasks"><i data-icon="branch"></i>任务依赖</a>
-        <a data-page="agent" href="/workbench?view=results&amp;mode=agent"><i data-icon="shield"></i>查证记录</a>
-        <a data-page="review" href="/workbench?view=review"><i data-icon="search"></i>复核助手</a>
-        <a data-page="methods" href="/workbench?view=methods"><i data-icon="book"></i>方法库</a>
-        <a data-page="memory" hidden href="/workbench?view=memory"><i data-icon="layers"></i>记忆库</a>
-      </details>
     </nav>
-    <div id="rail-content"></div>
     <footer>
-      <div class="profile"><span id="project-initials">NE</span><div><strong data-project>nextNEOpi</strong><small>验收工作区</small></div></div>
+      <div class="profile"><span id="project-initials">NE</span><div><strong data-project>nextNEOpi</strong><small id="profile-name">科研工作区</small></div></div>
     </footer>
   </aside>
   <button hidden id="mask" aria-label="关闭主菜单"></button>
   <div id="shell">
     <header class="top">
       <button aria-label="主菜单" aria-expanded="false" aria-controls="rail" id="menu"><i data-icon="menu"></i></button>
-      <a href="/workbench" data-project>nextNEOpi</a><i data-icon="chevron"></i><strong id="page">科研工作台</strong>
-      <span class="right"><i data-icon="shield"></i>重构新版<span> · 只读</span></span>
+      <nav id="destinations" aria-label="主导航">
+        <a href="/workbench" id="research-tab"><i data-icon="spark"></i>科研工作台</a>
+        <a href="/workbench?view=history" id="history-tab"><i data-icon="files"></i>历史结果</a>
+      </nav>
+      <span class="right"><span data-project>nextNEOpi</span><i data-icon="chevron"></i><strong id="page">科研工作台</strong></span>
     </header>
     <div id="alert" role="alert" hidden></div>
-    <main id="main"><p class="loading" role="status">正在加载验收数据…</p></main>
+    <main id="history-main" hidden></main>
+    <main id="main"><p class="loading" role="status">正在打开科研工作台…</p></main>
   </div>
   <template id="start">
     <div class="start">
@@ -70,8 +76,8 @@
           <g fill="#15977b"><circle cx="53" cy="46" r="3.5"/><circle cx="53" cy="12" r="3.5"/><circle cx="87" cy="30" r="7" stroke="#d9f6eb" stroke-width="3.5"/></g>
           <g fill="#536fc1"><circle cx="195" cy="48" r="3.5"/><circle cx="197" cy="12" r="3.5"/><circle cx="157" cy="30" r="7" stroke="#e2e9ff" stroke-width="3.5"/></g>
         </svg>
-        <h1>选择任务，复核已有证据</h1>
-        <p>两位 Agent 复查存档证据，不会重跑流程或改写验收结果。</p>
+        <h1>这次想复核什么？</h1>
+        <p>编排 Agent 选择查证办法，验收 Agent 独立核对每一项证据。</p>
       </header>
       <form id="compose">
         <div class="prompt">
@@ -83,6 +89,7 @@
             </select></label>
             <label class="tool"><i data-icon="cpu"></i><select id="engine" aria-label="判断来源">
               <option value="codex">本机 Codex</option>
+              <option value="archive">封存回放</option>
             </select></label>
             <button class="tool" id="options" type="button" aria-expanded="false" aria-controls="settings"><i data-icon="layers"></i><span></span><i data-icon="down"></i></button>
             <button class="primary send" id="send" type="submit"><span>开始复核</span><i data-icon="arrow"></i></button>

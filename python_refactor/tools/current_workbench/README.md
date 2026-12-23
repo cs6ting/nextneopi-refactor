@@ -1,50 +1,44 @@
-# 历史结果 · 只读报告
+# 科研工作台与历史结果
 
 [返回发布说明](../../README.md)
 
-页面按病例展示已核对的历史记录。整例耗时保留原运行版本，准确性逐任务列出复核日期和依据。历史耗时按单项和组合对照，修复前计时及仅有空结果的组合不计算耗时比。优化复测只比较重构版优化前后，独立计时不回填整例。
+[科研工作台](http://127.0.0.1:8765/workbench)是默认入口。支持新建复核、查阅任务、查看证据和保存查证方法。用户明确提交后才启动复核。封存回放读取归档判断，本机 Codex 仅接收原有匿名复核接口构造的资料。复核任务保存在各自执行端的私有目录，服务重启后可继续处理。该入口不会自动启动分析流程。
 
-服务器把页面和核验数据压缩到同一次响应中。浏览器在当前页面内完成切换、筛选和导出，刷新可获取新发布。页面和导出均包含私有记录，请勿放入公开目录。
+[历史结果](http://127.0.0.1:8765/workbench?view=history)保留汇报概览、准确性明细、历史耗时、优化复测和甘特图。历史数据只读，复核意见与正式验收分开保存。切换顶部标签时保留当前会话与筛选状态。旧的历史报告书签仍进入对应明细。
 
-## 数据与版本
+## 在私有工作区启动
 
-GitHub 维护应用代码、测试和服务配置模板。记录、结果和访问凭据单独保存。在带完整私有复核资料的工作区中，先核对单线程和多线程计划以及发布清单，再导出只包含展示所需信息的结果。导出仍属于私有项目资料。只有代码的公开检出目录不提供演示病例或默认结果。
-
-以下命令均从 Python 项目根目录运行。选择工作区外的私有目录保存导出文件。
+公开仓库仅维护源代码，所需的核验记录、方法库、数据及授权由私有工作区提供。先核对工作区版本和两份计划，再从 Python 项目根目录执行下列命令。
 
 ```sh
 umask 077
-mkdir -p "$HOME/.local/share/nextneopi-exports"
 data="$HOME/.local/share/nextneopi-exports/results.json"
-.venv/bin/python -B -m tools.current_workbench.serve --project "${PROJECT:-nextNEOpi}" --export "$data"
+mkdir -p "$(dirname "$data")"
+.venv/bin/python -B -m tools.current_workbench.serve --project "$PROJECT" --export "$data"
+.venv/bin/python -IB tools/current_workbench/desk.py --data "$data" --reviews results/.preview --port 8765
 ```
 
-## 启动与部署
+默认提供封存回放。使用本机已登录的 Codex 时，可在启动本机服务时显式增加 `--codex`。本机和服务器的 Python 3.11 环境都需安装项目锁定的 LangGraph 依赖。服务启动时检查档案与验收记录的任务映射、版本和逐项判断。可通过 `--check` 只执行启动检查。
 
-有匹配的导出文件时，Python 3.11 或更高版本仅使用标准库即可运行只读服务。调试时绑定本机回环地址。
+## 服务器部署
 
-```sh
-python3 -IB src/nextneopi/web_site.py --data "$data" --port 8765
-```
-
-Linux 常驻服务需要用户级 systemd、Python 3、OpenSSH、Bash、tar、curl、flock 和校验工具。在本机将 `HOST` 设为已有 SSH 别名。部署命令校验当前源码指纹和导出版本，只发送读取服务、静态文件、用户单元、私有结果和校验清单。服务端使用私有 Unix 套接字，部署会为当前账号启用退出登录后继续运行。
+在服务器账号的 `~/.local/share/nextneopi-workbench/runtime/lg-1.3.5-py311` 准备 Python 3.11 虚拟环境并按项目锁文件安装 LangGraph 1.3.5。发布工具发送已核验的导出、只读查询所需的归档资料、服务模块和单元文件。请在私有服务器上部署，不要提交私有导出或登录文件。
 
 ```sh
-python3 -IB tools/current_workbench/deploy.py --host "$HOST" --data "$data"
-ssh "$HOST" 'systemctl --user is-active nextneopi-workbench.service'
-remote_uid=$(ssh "$HOST" id -u)
-ssh -NT -o ExitOnForwardFailure=yes -L "127.0.0.1:8765:/run/user/$remote_uid/nextneopi-workbench/http.sock" "$HOST"
-```
-
-打开 [汇报概览](http://127.0.0.1:8765/workbench)。若已使用系统启动项转发此端口，省略手动转发。通过 [健康检查](http://127.0.0.1:8765/healthz) 核对版本和结果摘要。
-
-## 更新和恢复
-
-合入代码后重新核实版本与记录，再执行导出和部署。发布按源码指纹和打包内容分目录保存。切换版本后自动检查服务及导出的 SHA-256，失败时恢复上一份可用发布。仅更新 GitHub 分支不会替换服务器上的结果。
-
-```sh
+.venv/bin/python -IB tools/current_workbench/deploy.py --data "$data" --research-data src/nextneopi/research_data --host "$HOST"
 ssh "$HOST" 'systemctl --user status nextneopi-workbench.service --no-pager'
-ssh "$HOST" 'journalctl --user -u nextneopi-workbench.service -n 20 --no-pager'
+sock=$(ssh "$HOST" 'printf %s "$XDG_RUNTIME_DIR/nextneopi-workbench/http.sock"')
+ssh -NT -L "127.0.0.1:8765:$sock" "$HOST"
 ```
 
-停止常驻服务可执行 `systemctl --user disable --now nextneopi-workbench.service`。该命令保留已部署版本与私有结果。
+已有后台转发时省略最后两行。服务端只监听账号专用套接字，开放封存回放，复核记录在发布目录外保存。发布前检查依赖、文件摘要和资料一致性。切换后验证[服务状态](http://127.0.0.1:8765/healthz)，启动失败则恢复上一版。
+
+## 本机复核服务
+
+在已登录 Codex、具有同一份归档资料的本机工作区运行以下命令，或用本机的后台服务管理器启动。请在后台进程的 PATH 中提供 Codex CLI。
+
+```sh
+.venv/bin/python -IB tools/current_workbench/desk.py --reviews results/.preview --companion --port 18767 --codex
+```
+
+该服务仅监听本机回环地址。浏览器只允许标准端口 8765 的本机工作台访问，资料指纹匹配后才使用本机记录。没有本机服务时，网站使用服务器自己的封存回放。两端均不提供工作流提交接口。

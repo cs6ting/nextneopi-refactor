@@ -8,12 +8,12 @@ const snapshot = $("snapshot") ? JSON.parse($("snapshot").textContent) : null;
 let params;
 const base = "/workbench";
 const url = id => base + "?session=" + id;
-const names = {home:"汇报概览",history:"历史耗时",results:"准确性明细",time:"优化复测",timeline:"复测甘特图",tasks:"任务依赖",agent:"查证记录",review:"复核助手",methods:"方法库",memory:"记忆库",sessions:"复核记录"};
+const names = {home:"汇报概览",history:"历史耗时",results:"准确性明细",time:"优化复测",timeline:"复测甘特图",tasks:"任务依赖",agent:"查证记录",review:"科研工作台",projects:"项目管理",session:"任务复核",methods:"方法库",memory:"记忆库",sessions:"复核记录"};
 const stages = {scope:"识别任务",plan:"编排 Agent",rules:"核对验收条件",receipts:"调用记忆",assessment:"验收 Agent",result:"汇总与复核"};
 const statuses = {working:"进行中",pausing:"正在暂停",confirm:"待确认",paused:"已暂停",done:"已完成",failed:"需重试"};
 const date = value => new Date(value).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
 const time = value => new Date(value).toTimeString().slice(0,8);
-let data, desk, current, draft, timer;
+let data, desk, current, draft, timer, apiOrigin="";
 const memKey = "review-memory/";
 const view = {tab:"map",key:null,filter:"all",query:""};
 const rows = () => Object.values(data.rows).sort((a,b)=>a.number-b.number);
@@ -31,7 +31,7 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape"){menu(false);documen
 resolveIcons(document);
 async function api(path="",body) {
   const options = body ? {method:"POST",headers:{"Content-Type":"application/json","X-Review-Desk":"1"},body:JSON.stringify(body)} : {};
-  const answer=await fetch("/api/desk"+path,options);
+  const answer=await fetch(apiOrigin+"/api/desk"+path,options);
   if(!answer.headers.get("Content-Type")?.includes("application/json"))throw new Error("工作台服务尚未就绪，请刷新。");
   const content=await answer.json();
   if(!answer.ok)throw new Error(content.error || "请求失败，请稍后重试。");
@@ -46,20 +46,19 @@ function renderTemplate(id) {
   resolveIcons(main);
 }
 function heading(page) {
-  const tools=$("extra-tools");
-  tools.open=!!tools.querySelector('[data-page="'+page+'"]');
+  spaces[area].page=page;
   $("page").textContent=names[page] || names.home;
-  document.title=$("page").textContent+" · "+(data.project || "nextNEOpi");
+  document.title=$("page").textContent+" · "+(snapshot?.library.project || data?.project || "nextNEOpi");
   document.querySelectorAll("[data-page]").forEach(a=>{
     if(a.dataset.page===page)a.setAttribute("aria-current","page");
     else a.removeAttribute("aria-current");
   });
 }
 function recent(section,all=false) {
-  const header=div("between",el("h2","",all?"本地复核记录":"最近任务"));
+  const header=div("between",el("h2","",all?"复核记录":"最近任务"));
   if(!all)header.append(link("查看全部 →",base+"?view=sessions","text"));
   const list=div("recent-list");
-  const jobs=desk.recent.filter(job=>job.engine==="codex").slice(0,all ? 80 : 5);
+  const jobs=desk.recent.slice(0,all ? 80 : 5);
   for(const job of jobs){
     const a=link("",url(job.id),"recent");
     a.append(div("recent-icon",icon(job.engine==="codex"?"branch":"clock")),
@@ -104,7 +103,7 @@ function start() {
   if(!scope.value)scope.value="auto";
   field.value=use.goal ?? (match ? "复核"+match.label+"的历史证据和验收判断。" : "");
   engine.options[0].disabled=!desk.live;
-  engine.value="codex";
+  engine.value=use.engine || (desk.live ? "codex" : "archive");
   $("confirm").checked=use.confirm===true;
   function configure() {
     const count=selectedIn(list).length;
@@ -173,8 +172,15 @@ function start() {
     try {
       const job=await api("",{goal:field.value,engine:engine.value,scope:scope.value,
         enabled:selectedIn(list),confirm:$("confirm").checked});
-      location.assign(url(job.id));
-    }catch(e){error(e);$("send").disabled=false;}
+      if(!field.isConnected)return;
+      draft=null;
+      if(area==="research")await navigate(url(job.id));
+      else{
+        spaces.research.path=url(job.id);
+        spaces.research.ready=false;
+        $("research-tab").href=spaces.research.path;
+      }
+    }catch(e){if(field.isConnected){error(e);$("send").disabled=false;}}
   };
   recent(main.querySelector(".recents"));
   $("rail-content").replaceChildren(div("rail-project",tiny("当前项目"),strong(data.project || "nextNEOpi"),p("复查存档证据"),
@@ -185,7 +191,12 @@ function start() {
 function collection(page) {
   const box=div("collection",el("h1","",names[page]));
   main.replaceChildren(box);
-  if(page==="sessions"){
+  if(page==="projects"){
+    box.append(div("project-cover",strong(data.project||"nextNEOpi"),
+      p(rows().length+" 项任务　·　"+data.repositories.length+" 个参考仓库　·　"+Object.keys(data.recipes).length+" 种查证方法"),
+      div("links",link("新建复核",base,"primary"),link("查看历史结果",base+"?view=history","secondary"))));
+    recent(box,true);
+  }else if(page==="sessions"){
     recent(box,true);
   }else if(page==="memory"){
     box.append(p("选择本机后续任务默认可以使用的查证办法。历史结论不会写入记忆，每次都重新核对证据。","muted"));
@@ -204,7 +215,7 @@ function collection(page) {
     box.append(p("按任务查阅方法及适用范围。"+data.repositories.length+" 个仓库仅作调研参考。","muted"));
     const items=div("catalog-list"), note=div("catalog-detail");
     function show(t){
-      note.replaceChildren(el("h2","",t.label),tiny(t.task),methodCard(data,t),link("查看验收依据 →",base+"?view=results&task="+encodeURIComponent(t.task),"primary"));
+      note.replaceChildren(el("h2","",t.label),tiny(t.task),methodCard(data,t),div("links",link("复核此节点 →",base+"?view=review&task="+encodeURIComponent(t.task),"primary"),link("查看验收依据",base+"?view=results&task="+encodeURIComponent(t.task),"text")));
       for(const b of items.children)b.classList.toggle("chosen",b.dataset.ref===t.id);
     }
     function render(query=""){
@@ -227,7 +238,7 @@ function openPanel(tab,key,filter,visible=true) {
   if (filter){view.filter=filter;view.query="";}
   inspector(data,current,view,openPanel);
   document.querySelector(".panel-content").scrollTop=0;
-  if(visible){
+  if(visible && area==="research"){
     document.body.classList.add("inspect-open");
     const address=new URL(location.href);
     address.searchParams.set("tab",tab);
@@ -240,6 +251,7 @@ function edit(job,goal,scope,configured=true) {
   clearTimeout(timer);
   draft = {goal:goal || job.goal,engine:job.engine,scope:scope || job.scope,enabled:job.enabled,confirm:job.confirm,configure:configured};
   document.body.classList.remove("inspect-open","session");
+  current=null;
   history.pushState(null,"",base+"?view=review");
   heading("review");
   start();
@@ -258,7 +270,7 @@ function describe(text) {
 async function change(action) {
   try{
     const result=await api("/"+current.id+"/"+action,{});
-    update(result);
+    if(current?.id===result.id)update(result);
   }catch(e){error(e);}
 }
 function line(key,role,mark,tone,content) {
@@ -413,7 +425,7 @@ function update(job) {
   $("operations").replaceChildren();
   if(job.status==="working")$("operations").append(btn("暂停","secondary",()=>change("pause")));
   if(job.status==="paused" || job.status==="failed")$("operations").append(btn("继续","secondary",()=>change("resume")));
-  if(desk.live)$("operations").append(btn("调整方案","secondary",()=>edit(job)));
+  if(desk.available)$("operations").append(btn("调整方案","secondary",()=>edit(job)));
   const hit=job.ids.find(k=>job.receipts?.[k]?.fact);
   if(initial){
     view.key=job.ids.find(k=>[k,data.rows[k].task].includes(params.get("task"))) || hit || job.plan?.focus[0] || job.ids[0];
@@ -438,11 +450,11 @@ function update(job) {
 async function poll(){
   try{
     const row=await api("/"+current.id);
-    if(draft)return;
+    if(draft || current?.id!==row.id)return;
     $("alert").hidden=true;
     if(row.status!==current.status||row.events.length!==current.events.length)update(row);
     else if(active(row))timer=setTimeout(poll,1800);
-  }catch(e){if(!draft){error(e);timer=setTimeout(poll,5000);}}
+  }catch(e){if(!draft&&current){if(area==="research")error(e);timer=setTimeout(poll,5000);}}
 }
 function session(job){
   document.body.classList.add("session");
@@ -468,7 +480,7 @@ function session(job){
 }
 
 const results = base+"?view=results";
-function findTask() {
+function findTask(list) {
   const form=el("form","lookup");
   const input=el("input");
   input.type="search";
@@ -480,19 +492,19 @@ function findTask() {
   form.onsubmit=e=>{
     e.preventDefault();
     const q=input.value.trim();
-    const t=rows().find(t=>t.number===Number(q));
+    const t=list.find(t=>t.number===Number(q));
     navigate(results+(t?"&task="+encodeURIComponent(t.task):q?"&q="+encodeURIComponent(q):""));
   };
   return form;
 }
-function overview() {
-  const list=rows(), units=data.tests || [];
+function overview(data,main) {
+  const list=Object.values(data.rows).sort((a,b)=>a.number-b.number), units=data.tests || [];
   const valid=list.filter(t=>t.verified);
   const exact=valid.filter(t=>t.comparison.accuracy==="一致").length;
   const missing=list.filter(t=>t.comparison.accuracy_verdict==="证据有限");
   const fail=list.length-valid.length-missing.length;
   const intro=div("between overview-title",div("",el("h1","",(data.project||"项目")+" 历史结果"),
-    p((data.history?"整例结束 "+data.history.date+"　·　":"")+"复核截至 "+data.date,"muted")),findTask());
+    p((data.history?"整例结束 "+data.history.date+"　·　":"")+"复核截至 "+data.date,"muted")),findTask(list));
   const groups=[
     ["exact","核对一致",exact],["diff","有差异，已通过",valid.length-exact],
     ["limited","待补证据",missing.length],["fail","未通过",fail]
@@ -572,94 +584,186 @@ function overview() {
   if(location.hash==="#benchmarks")$("benchmarks")?.scrollIntoView();
 }
 
-async function renderPage(){
-  params=new URLSearchParams(location.protocol==="file:"?location.hash.slice(1):location.search);
-  const key=params.get("session"), page=params.get("view");
-  const live=desk.live && desk.available;
-  if(key && !live) {
-    const task=params.get("task");
-    location.replace(results+(task?"&task="+encodeURIComponent(task):""));
-    return;
-  }
-  if(key) {
-    heading("review");
-    return session(await api("/"+key));
-  }
-  if(page==="results" || (!page && params.has("task"))){
-    await WorkbenchResults.renderResults(main,params,data,navigate,snapshot?.trials);
-    const selected=params.get("mode");
-    heading(["time","timeline","history","tasks","agent"].includes(selected)?selected:"results");
-    return;
-  }
-  if(page==="review"){
-    if(!live){
-      history.replaceState(null,"",WorkbenchUI.pageAddress(results+"&accuracy=limited"));
-      return renderPage();
-    }
-    heading(page);return start();
-  }
-  if(page==="methods" || (live && ["memory","sessions"].includes(page))){
-    heading(page);return collection(page);
-  }
-  heading("home");
-  overview();
-}
+// The desk owns sessions. The report always renders the immutable export.
+const historyMain=$("history-main");
+const offline=location.protocol==="file:";
+const spaces={
+  research:{path:base,scroll:0,ready:false,page:"review"},
+  history:{path:base+"?view=history",scroll:0,ready:false,page:"home"}
+};
+let area, sequence=0, connecting;
+const pathNow=()=>base+(offline?location.hash.slice(1):location.search);
+const isHistory=p=>offline||["history","home","results"].includes(p.get("view"))||
+  (!p.has("session")&&!p.has("view")&&p.has("task"));
 
-function showFailure(e){
-  main.replaceChildren(div("collection",el("h2","","当前记录暂时无法打开"),p(e.message),
-    btn("重新加载","secondary",()=>location.reload())));
-}
-
-// Only the read-only viewer reuses a snapshot. The live review console still owns its sessions.
-function navigate(target,replace=false){
-  if(!snapshot)return location.assign(target);
-  if(!replace){
-    history.replaceState({scroll:scrollY},"",location.href);
-    history.pushState(null,"",WorkbenchUI.pageAddress(target));
+async function connect(){
+  let context;
+  // Only the designated loopback origin can attach the user's own review engine.
+  if(snapshot && ["http://127.0.0.1:8765","http://localhost:8765"].includes(location.origin)){
+    try{
+      const answer=await fetch("http://127.0.0.1:18767/api/desk/context",{signal:AbortSignal.timeout(2200)});
+      if(answer.ok){
+        context=await answer.json();
+        if(context.library?.source!==snapshot.source)context=null;
+        else apiOrigin="http://127.0.0.1:18767";
+      }
+    }catch{ /* The server's own replay desk remains available. */ }
   }
-  menu(false);
-  renderPage().then(()=>{
-    if(location.hash!=="#benchmarks")window.scrollTo(0,replace?history.state?.scroll||0:0);
-    const title=main.querySelector("h1");
-    if(title){title.tabIndex=-1;title.focus({preventScroll:true});}
-  }).catch(showFailure);
-}
-
-async function init(){
-  if(snapshot){
-    data=snapshot.library;
-    desk={live:false,available:false,recent:[]};
-    history.scrollRestoration="manual";
-    document.addEventListener("click",e=>{
-      if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
-      const a=e.target.closest("a[href]");
-      if(!a||a.target||a.hasAttribute("download"))return;
-      const dest=new URL(a.href);
-      if(dest.origin!==location.origin||dest.pathname!==base||dest.searchParams.has("session"))return;
-      e.preventDefault();
-      navigate(dest.href);
-    });
-    window.addEventListener("popstate",()=>navigate(location.href,true));
+  if(!context && snapshot)context=await api("/context");
+  if(context){
+    data=context.library;desk=context;
   }else{
     [data,desk]=await Promise.all([api("/library"),api()]);
-    window.addEventListener("popstate",()=>location.reload());
   }
-  const project=data.project || "nextNEOpi";
-  document.querySelector('[data-page="history"]').hidden=!data.history;
   if(snapshot){
-    $("extra-tools").hidden=true;
-    $("rail").querySelector("footer small").textContent="单病例 · 历史存档";
-    document.querySelector(".top .right").textContent=location.protocol==="file:"?"离线存档 · "+data.date:"历史结果 · 只读";
+    if(snapshot.source!==data.source)throw new Error("复核档案版本不匹配，请刷新页面。");
+    data.project=snapshot.library.project;
   }
+  projectName(data.project);
+}
+function projectName(value){
+  const project=value||"nextNEOpi";
   for(const node of document.querySelectorAll("[data-project]"))node.textContent=project;
   $("project-initials").textContent=project.slice(0,2).toUpperCase();
-  const live=desk.live && desk.available;
-  document.querySelector('[data-page="memory"]').hidden=!live;
-  if(!live){
-    names.review="待补证据";
-    document.querySelector('[data-page="review"]').hidden=true;
-  }
-  await renderPage();
 }
-init().catch(showFailure);
+async function ensureDesk(){
+  if(!connecting)connecting=connect().catch(e=>{connecting=null;throw e;});
+  return connecting;
+}
+
+function remember(){
+  if(!area)return;
+  const here=spaces[area];
+  here.path=pathNow();here.scroll=window.scrollY;
+  here.inspect=document.body.classList.contains("inspect-open");
+  $(area+"-tab").href=here.path;
+}
+function reveal(which){
+  area=which;
+  const report=which==="history";
+  main.hidden=report;
+  historyMain.hidden=!report;
+  $("research-menu").hidden=report;
+  $("history-menu").hidden=!report;
+  $("profile-name").textContent=report?"单病例 · 历史存档":"科研工作区";
+  document.body.classList.toggle("session",!report&&!!current);
+  document.body.classList.toggle("inspect-open",!report&&!!current&&!!spaces.research.inspect);
+  for(const key of Object.keys(spaces)){
+    const tab=$(key+"-tab");
+    if(key===area)tab.setAttribute("aria-current","page");
+    else tab.removeAttribute("aria-current");
+  }
+  $("alert").hidden=true;
+  menu(false);
+}
+function clearJob(){
+  clearTimeout(timer);
+  current=draft=null;spaces.research.inspect=false;
+  Object.assign(view,{tab:"map",key:null,filter:"all",query:""});
+  document.body.classList.remove("inspect-open","session");
+  $("rail-content").replaceChildren();
+}
+function showFailure(e){
+  const box=area==="history"?historyMain:main;
+  const retry=btn("重新连接","secondary",()=>route(false));
+  box.replaceChildren(div("collection",el("h2","","暂时无法打开"+(area==="history"?"历史结果":"科研工作台")),p(e.message),retry));
+}
+
+async function route(restore=false){
+  const token=++sequence;
+  const query=new URL(pathNow(),location.href).searchParams;
+  const which=isHistory(query)?"history":"research";
+  const state=spaces[which];
+  const reuse=state.ready&&state.path===pathNow()&&restore;
+  const position=reuse?state.scroll:restore?history.state?.scroll||0:0;
+  reveal(which);
+  if(reuse){
+    heading(state.page);
+    window.scrollTo(0,position);
+    return;
+  }
+  state.ready=false;
+  try {
+    const page=query.get("view");
+    if(which==="history"){
+      if(!snapshot)await ensureDesk();
+      if(token!==sequence)return;
+      const report=snapshot?.library||data;
+      $("history-menu").querySelector('[data-page="history"]').hidden=!report.history;
+      if(page==="results"||query.has("task")){
+        const mode=query.get("mode");
+        heading(["time","history","timeline","tasks","agent"].includes(mode)?mode:"results");
+        await WorkbenchResults.renderResults(historyMain,query,report,navigate,snapshot?.trials);
+        if(token===sequence)heading(state.page);
+      }else{
+        heading("home");
+        overview(report,historyMain);
+      }
+    }else{
+      const key=query.get("session");
+      clearJob();
+      params=query;
+      heading(key?"session":(["methods","projects","sessions","memory"].includes(page)?page:"review"));
+      main.replaceChildren(p("正在打开科研工作台…","loading"));
+      const hadDesk=!!desk;
+      await ensureDesk();
+      if(token!==sequence)return;
+      if(key){
+        const job=await api("/"+key);
+        if(token!==sequence)return;
+        session(job);
+      }else{
+        if(hadDesk && !["methods","memory"].includes(page)){
+          const info=await api();
+          if(token!==sequence)return;
+          Object.assign(desk,info);
+        }
+        if(["methods","projects","memory","sessions"].includes(page))collection(page);
+        else start();
+      }
+    }
+    if(token!==sequence)return;
+    state.path=pathNow();state.ready=true;
+    $(area+"-tab").href=state.path;
+    if(location.hash!=="#benchmarks")window.scrollTo(0,position);
+  }catch(e){if(token===sequence)showFailure(e);}
+}
+
+function navigate(target,restore=false){
+  remember();
+  const dest=new URL(target,location.href);
+  const next=base+dest.search;
+  history.replaceState({scroll:window.scrollY},"",location.href);
+  if(pathNow()!==next)history.pushState(null,"",WorkbenchUI.pageAddress(next));
+  return route(restore||isHistory(dest.searchParams)!==(area==="history"));
+}
+function init(){
+  history.scrollRestoration="manual";
+  if(snapshot)projectName(snapshot.library.project);
+  if(offline){
+    $("research-tab").hidden=true;
+    $("history-tab").href=base+"?view=history";
+  }
+  document.addEventListener("click",event=>{
+    if(event.defaultPrevented||event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+    const a=event.target.closest("a[href]");
+    if(!a||a.target||a.hasAttribute("download"))return;
+    const dest=new URL(a.href);
+    if(dest.origin!==location.origin||dest.pathname!==base)return;
+    event.preventDefault();
+    if(a.id==="research-tab"||a.id==="history-tab"){
+      const key=a.id==="history-tab"?"history":"research";
+      menu(false);
+      if(key!==area)navigate(spaces[key].path,true);
+      return;
+    }
+    navigate(dest.href);
+  });
+  window.addEventListener("popstate",()=>{
+    if(area)spaces[area].scroll=scrollY;
+    route(true);
+  });
+  route();
+}
+init();
 })();

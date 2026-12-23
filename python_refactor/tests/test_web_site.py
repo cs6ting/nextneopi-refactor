@@ -60,6 +60,57 @@ class ViewerTests(unittest.TestCase):
         bundle["library"]["project"] = "changed"
         self.assertEqual(site.inline_policy(site.assets(bundle)), policy)
 
+    def test_two_distinct_destinations(self):
+        page = site.assets(report())["/workbench"][0].decode()
+        self.assertIn('href="/workbench" id="research-tab"', page)
+        self.assertIn('href="/workbench?view=history" id="history-tab"', page)
+        self.assertIn('id="research-menu"', page)
+        self.assertIn('id="history-menu"', page)
+        for query in ("", "view=history", "view=projects", "view=methods", "view=memory",
+                      "view=sessions", "session=123", "view=results&mode=history"):
+            self.assertIsNone(site.canonical("/workbench", parse_qs(query), live=True))
+
+    def test_companion_and_private_server_permissions(self):
+        from unittest.mock import Mock
+        from tools.current_workbench.desk import Portal
+        desk = Mock()
+        desk.create.return_value = {"status": "working"}
+        origin = "http://127.0.0.1:8765"
+        with site.ThreadingHTTPServer(("127.0.0.1", 0), Portal) as server:
+            server.desk = desk
+            server.companion = True
+            server.origins = {origin}
+            server.pages = site.assets(report())
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def request(method, path, source):
+                    c = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                    try:
+                        c.request(method, path, "{}", {"Content-Type": "application/json", "Origin": source,
+                                                       "X-Review-Desk": "1"})
+                        r = c.getresponse()
+                        return r.status, r.getheader("Access-Control-Allow-Origin"), r.read()
+                    finally:
+                        c.close()
+
+                for other in ("null", "https://foreign.invalid", origin + "0"):
+                    self.assertEqual(request("OPTIONS", "/api/desk", other)[:2], (403, None))
+                    self.assertEqual(request("POST", "/api/desk", other)[:2], (403, None))
+                desk.create.assert_not_called()
+                self.assertEqual(request("OPTIONS", "/api/desk", origin)[:2], (204, origin))
+                status, cors, payload = request("POST", "/api/desk", origin)
+                self.assertEqual((status, cors, json.loads(payload)), (202, origin, {"status": "working"}))
+                self.assertEqual(request("POST", "/api/current", origin)[0], 404)
+                self.assertEqual(request("POST", "/api/runs", origin)[0], 404)
+                self.assertEqual(request("GET", "/api/desk/library", origin)[0], 404)
+                server.companion = False
+                self.assertEqual(request("POST", "/api/desk", "https://foreign.invalid")[0], 403)
+                desk.create.assert_called_once()
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+
     def test_only_reads(self):
         with site.ThreadingHTTPServer(("127.0.0.1", 0), site.Viewer) as server:
             server.pages = site.assets(report())
@@ -79,7 +130,8 @@ class ViewerTests(unittest.TestCase):
                     self.assertEqual(response.status, status, path)
                     if path == "/workbench":
                         self.assertEqual(response.getheader("Cache-Control"), "no-store")
-                        self.assertEqual(response.getheader("Content-Security-Policy"), site.inline_policy(server.pages))
+                        expected_policy = site.inline_policy(server.pages) + "; connect-src 'self' http://127.0.0.1:18767"
+                        self.assertEqual(response.getheader("Content-Security-Policy"), expected_policy)
                     response.read()
                     c.close()
             finally:

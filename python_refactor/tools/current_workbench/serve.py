@@ -66,6 +66,7 @@ def bundle():
     result = {"format": 1, "current": data, "library": public_library(data, source),
               "trials": trial_records(source)}
     result["library"]["history"] = history(data, source)
+    result["review_source"] = source["source"]
     validate(result)
     return result
 
@@ -80,7 +81,9 @@ def main():
     payload = bundle()
     payload["library"]["project"] = args.project
     if not args.export:
-        serve(payload, port=args.port)
+        from .desk import Portal, configure
+        serve(payload, port=args.port, handler=Portal,
+              setup=lambda server: configure(server, Path("results/.preview")))
         return
     with NamedTemporaryFile(dir=args.export.parent, delete=False) as out:
         out.write(encoded(payload))

@@ -477,9 +477,6 @@ a.chart-row:hover {background:var(--mint)}
   .cmp-value {font-size:.83rem}
 }
 
-#extra-tools {border-top:1px solid var(--line);margin-top:18px;padding-top:15px}
-#extra-tools summary {display:flex;justify-content:space-between;align-items:center;padding:10px 12px;color:var(--muted);font-size:.89rem}
-#extra-tools[open] summary svg{transform:rotate(180deg)}
 .overview {max-width:1290px;display:grid;grid-template-columns:100%;gap:17px;padding:27px clamp(18px,3.4vw,53px) 38px}
 .overview-title {gap:12px;flex-wrap:wrap}
 .overview h1 {margin-bottom:5px}
@@ -654,3 +651,23 @@ main h1:focus {outline:none}
 @media(max-width:720px){.now-proof{grid-template-columns:1fr}}
 
 .collection.current>small:last-child{display:block;margin-top:22px;color:#617589;overflow-wrap:anywhere}
+
+
+/* Both areas keep their own content and sidebar while the navigation stays visible. */
+.top {position:sticky;top:0;background:white;z-index:6}
+#destinations {display:flex;align-items:stretch;height:100%;gap:25px}
+#destinations a {display:flex;align-items:center;gap:8px;font-size:1rem;font-weight:560;
+  padding:3px 6px 0;border-bottom:3px solid transparent;color:#536973;white-space:nowrap}
+#destinations a[aria-current] {border-color:var(--accent);color:var(--accent);font-weight:680}
+#destinations a:hover {color:var(--accent)}
+.top .right .icon {width:14px;margin:0 7px}
+#rail .new {margin-bottom:14px}
+#history-main,#main {scroll-margin-top:var(--top)}
+#history-main .collection {scroll-margin-top:var(--top)}
+#alert {top:calc(var(--top) + 8px)}
+@media(max-width:700px) {
+  .top .right {display:none}
+  #destinations {gap:14px}
+  #destinations a {font-size:.945rem;gap:6px;padding-inline:4px}
+}
+@media(max-width:355px) {#destinations .icon {display:none}}

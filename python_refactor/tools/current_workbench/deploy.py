@@ -15,7 +15,14 @@ from nextneopi.web_site import STATIC, validate
 from nextneopi.source_provenance import source_digest, source_manifest
 
 
-def bundle(data):
+REVIEW_FILES = ("__init__", "agent_effect", "blind_review", "codex_review", "method_review",
+                "research", "review_metrics", "workbench", "workbench_sessions", "workflow_catalog", "web_site")
+ARCHIVES = ("agent_effect.json", "blind.json", "blind_notes.json", "project_memory.json",
+            "recommendations.json", "repositories.json", "result_updates.json", "review_notes.json",
+            "survey.csv", "validation.json")
+
+
+def bundle(data, research_data=None):
     meta = json.loads((ROOT / "SOURCE_VERSION.json").read_bytes())
     src = ROOT / "src/nextneopi"
     files = source_manifest(src)
@@ -29,10 +36,15 @@ def bundle(data):
     validate(info)
     if info["current"]["version"] != version[:12]:
         raise ValueError("The reviewed export does not match the viewer release")
-    payload = {"web_site.py": (src / "web_site.py").read_bytes(), "results.json": raw,
+    archive = research_data or src / "research_data"
+    payload = {"results.json": raw, "desk.py": Path(__file__).with_name("desk.py").read_bytes(),
                "nextneopi-workbench.service": Path(__file__).with_name("nextneopi-workbench.service").read_bytes()}
+    for name in REVIEW_FILES:
+        payload[f"nextneopi/{name}.py"] = (src / (name + ".py")).read_bytes()
     for f in STATIC:
-        payload["web_ui/" + f] = (src / "web_ui" / f).read_bytes()
+        payload["nextneopi/web_ui/" + f] = (src / "web_ui" / f).read_bytes()
+    for f in ARCHIVES:
+        payload["nextneopi/research_data/" + f] = (archive / f).read_bytes()
     payload["SHA256SUMS"] = "".join(hashlib.sha256(b).hexdigest() + "  " + name + "\n"
                                      for name, b in payload.items()).encode()
     tag = version[:12] + "-" + hashlib.sha256(payload["SHA256SUMS"]).hexdigest()[:16]
@@ -65,6 +77,8 @@ trap 'rm -rf -- "$temp"' EXIT
 tar -xzf - -C "$temp" --no-same-owner
 (cd "$temp" && sha256sum --status -c SHA256SUMS)
 test "$(loginctl show-user "$USER" -p Linger --value)" = yes || loginctl enable-linger "$USER" --no-ask-password
+test -x "$dest/runtime/lg-1.3.5-py311/bin/python" || { echo "Missing private LangGraph runtime" >&2; exit 1; }
+"$dest/runtime/lg-1.3.5-py311/bin/python" -IB "$temp/desk.py" --data "$temp/results.json" --reviews "$dest/reviews" --check
 old=$(readlink "$dest/current" || true)
 test ! -e "$dest/current" || test -n "$old"
 if test -z "$old" && test -e "$units/$unit"; then
@@ -115,10 +129,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="Configured SSH alias")
     parser.add_argument("--data", required=True, type=Path)
+    parser.add_argument("--research-data", type=Path, help="Private, verified review archives")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.host):
         parser.error("Use an SSH host alias")
-    tag, digest, raw = bundle(args.data)
+    tag, digest, raw = bundle(args.data, args.research_data)
     command = INSTALL.replace("__RELEASE__", tag).replace("__CHECKSUM__", digest)
     subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=18",
                     "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",

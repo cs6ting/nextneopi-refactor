@@ -36,12 +36,12 @@ def canonical(path, params, *, live=False):
                 if params.get("tab") == ["memory"]:
                     args["mode"] = "agent"
             return "/workbench?" + urlencode(args)
-        if view == "projects":
+        if view == "projects" and not live:
             return "/workbench"
         if view == "results" and mode in {"time", "timeline"} and set(params).intersection(
                 {"unit", "range", "q", "clock", "sort", "time", "group"}):
             return RESULTS + "&mode=" + mode + ("&" + urlencode({"task": task}) if task else "")
-        if "run" not in params and view in {"", "results", "home", "methods", "review", "sessions", "memory"}:
+        if "run" not in params and view in {"", "results", "home", "history", "methods", "review", "projects", "sessions", "memory"}:
             if path == "/workbench":
                 return None
             return "/workbench" + ("?" + urlencode(params, doseq=True) if params else "")
@@ -150,6 +150,8 @@ def standalone(files):
         scripts.append(b'<script data-source="' + name.encode() + b'">' + code + b'</script>')
     # The JSON is a non-executable data block. No archived text may terminate it.
     payload = b'{"library":' + files["/api/desk/library"][0] + b',"trials":' + files["/api/current/trials"][0] + b'}'
+    if "/api/desk/source" in files:
+        payload = payload[:-1] + b',"source":' + files["/api/desk/source"][0] + b"}"
     snapshot = b'<script id="snapshot" type="application/json">' + payload.replace(b"<", b"\\u003c") + b'</script>'
     body, end = rest.split(b"</body>")
     return head + b"<style>" + css + b"</style>" + body + snapshot + b"".join(scripts) + b"</body>" + end
@@ -164,6 +166,8 @@ def assets(bundle):
     docs = {"/api/desk": {"live": False, "available": False, "recent": []},
             "/api/current": current, "/api/current/trials": bundle["trials"],
             "/api/desk/library": bundle["library"], "/healthz": health}
+    if "review_source" in bundle:
+        docs["/api/desk/source"] = bundle["review_source"]
     pages = {k: (encoded(v), "application/json") for k, v in docs.items()}
     pages["/api/current/export.csv"] = (export_checks(current), "text/csv")
     for file in STATIC:
@@ -189,12 +193,13 @@ class Viewer(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", inline_policy(self.server.pages)
+        self.send_header("Content-Security-Policy", inline_policy(self.server.pages) +
+                         "; connect-src 'self' http://127.0.0.1:18767"
                          if mime == "text/html" else "default-src 'none'; frame-ancestors 'none'")
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
-        if self.command == "GET" and body:
+        if self.command != "HEAD" and body:
             self.wfile.write(body)
 
     def do_GET(self):
@@ -206,7 +211,7 @@ class Viewer(BaseHTTPRequestHandler):
             query = parse_qs(url.query, keep_blank_values=True, max_num_fields=32)
         except ValueError:
             return self.reply(400)
-        dest = canonical(url.path, query)
+        dest = canonical(url.path, query, live=getattr(self.server, "reviews", False))
         if dest:
             return self.reply(302, Location=dest)
         if url.path == "/favicon.ico":
@@ -230,7 +235,7 @@ class PrivateServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
 
-def serve(bundle, *, port=8765, socket_path=None):
+def serve(bundle, *, port=8765, socket_path=None, handler=Viewer, setup=None):
     pages = assets(bundle)
     if socket_path:
         sock = Path(socket_path)
@@ -249,12 +254,14 @@ def serve(bundle, *, port=8765, socket_path=None):
                     sock.unlink()
                 else:
                     raise OSError("Socket is already serving requests")
-        server = PrivateServer(str(sock), Viewer)
+        server = PrivateServer(str(sock), handler)
         sock.chmod(0o600)
     else:
-        server = ThreadingHTTPServer(("127.0.0.1", port), Viewer)
+        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     with server:
         server.pages = pages
+        if setup is not None:
+            setup(server)
         server.compressed = {k: gzip.compress(v[0], compresslevel=6, mtime=0)
                              for k, v in pages.items() if len(v[0]) > 1000}
         print("Workbench ready", server.server_address, flush=True)
