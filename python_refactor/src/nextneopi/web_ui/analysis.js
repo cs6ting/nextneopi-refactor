@@ -472,5 +472,4 @@ route();
 syncLayout();
 
 if (["/", "/reports"].includes(location.pathname) && !new URLSearchParams(location.search).has("run")) {
-  import("/workflow-map.js").then(({ setupResearchHome }) => setupResearchHome()).catch(() => {});
 }

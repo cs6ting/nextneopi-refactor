@@ -82,7 +82,7 @@ export function methodCard(data, t, plan) {
   const ids = new Set(t.repo_ids);
   const candidates = data.repositories.filter(r => ids.has(r.id));
   const list = div("repo-list", el("h3", "", "调研过的仓库 · " + candidates.length),
-    tiny("均为历史调研资料，本次没有运行这些仓库。"));
+    tiny("仓库链接仅供参考。"));
   for (const repo of candidates) {
     const site = link(repo.id + " ↗", repo.url, "out");
     site.target = "_blank";
@@ -91,7 +91,7 @@ export function methodCard(data, t, plan) {
       p(repo.description), repo.note && p(repo.note, "muted")));
   }
   return div("stack", plan && card,
-    div("paper stack", div("between", el("h3", "", "历史方法与候选"), badge(t.action)),
+    div("paper stack", div("between", el("h3", "", "方法与候选"), badge(t.action)),
       p(t.baseline), strong("可对照的方法"), p(t.alternatives), strong("互补价值"), p(t.benefit),
       strong("局限"), p(t.limitations), strong("使用建议"), p(t.usage)), list);
 }
@@ -104,8 +104,6 @@ function status(job, id) {
   return "pending";
 }
 const colors = { gained:"补证支持", guard:"暂缓", supported:"支持", hold:"待核", hit:"有新证据", gap:"待补", pending:"已载入" };
-const oldLink = (t) => link("核对首轮盲审与原验收 ↗",
-  "/orchestration?" + new URLSearchParams({view:"blind",group:"all",task:t.task}), "out");
 function evidence(data, job, t) {
   const answer = job.assessment?.answers[t.id];
   const receipt = job.receipts?.[t.id];
@@ -134,10 +132,7 @@ function evidence(data, job, t) {
     strong("耗时 · "+check.timing.verdict),p(check.timing.reason),
     link("查看验收结果与来源 →","/workbench?view=results&task="+encodeURIComponent(t.task),"text"));
   return div("stack", actual, tiny("以下是 Agent 根据当时可见证据给出的判断。"), decision, facts,
-    div("paper stack",el("h3", "", "历史对照"),
-      div("between", strong("首轮盲审"),badge(data.grades[t.decision])),p(t.reason),
-      div("between",strong("原验收"),badge(t.original_label)),p(t.original_evidence),
-      t.followup && p("首轮建议　" + t.followup,"muted"),oldLink(t)),src);
+    t.followup && p("复核建议　" + t.followup,"muted"),src);
 }
 
 function memory(data, job, t, open) {
@@ -159,15 +154,6 @@ function memory(data, job, t, open) {
         change && p(change.status === "gained" ? "复评引用了补充证据，建议从证据不足改为范围内支持。" :
           change.cited ? "复评引用了补充证据，仍需核对判断范围。" : "没有可归因于新增证据的支持。"),
         btn("查看引用和原始记录 →", "text", () => open("evidence",t.id))));
-  }
-  if (t.trial) {
-    const trial = t.trial;
-    const group = div("paper stack", el("h3", "", "同一任务的历史对照"),tiny("两次独立的 Codex 封存判断，供参考。"));
-    for (const [name,response] of [["只读摘要",trial.control],["按原查法补证",trial.review]]) {
-      group.append(div("between",strong(name),badge(data.grades[response.decision],response.decision==="supported"?"good":"")),
-        p(response.reason));
-    }
-    content.append(group);
   }
   return content;
 }

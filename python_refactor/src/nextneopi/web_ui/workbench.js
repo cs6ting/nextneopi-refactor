@@ -5,7 +5,7 @@ const main = $("main");
 const params = new URLSearchParams(location.search);
 const base = "/workbench";
 const url = id => base + "?session=" + id;
-const names = {home:"科研工作台",results:"验收结果",projects:"项目管理",methods:"方法库",memory:"记忆库"};
+const names = {home:"项目概览",results:"准确性验收",time:"模块提速",timeline:"复测甘特图",tasks:"流程任务图",agent:"智能体查证",review:"复核助手",methods:"方法库",memory:"记忆库",sessions:"复核记录"};
 const stages = {scope:"识别任务",plan:"编排 Agent",rules:"核对验收条件",receipts:"调用记忆",assessment:"验收 Agent",result:"汇总与复核"};
 const statuses = {working:"进行中",pausing:"正在暂停",confirm:"待确认",paused:"已暂停",done:"已完成",failed:"需重试"};
 const date = value => new Date(value).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
@@ -29,7 +29,7 @@ resolveIcons(document);
 async function api(path="",body) {
   const options = body ? {method:"POST",headers:{"Content-Type":"application/json","X-Review-Desk":"1"},body:JSON.stringify(body)} : {};
   const answer=await fetch("/api/desk"+path,options);
-  if(!answer.headers.get("Content-Type")?.includes("application/json"))throw new Error("本地服务尚未就绪，请刷新。");
+  if(!answer.headers.get("Content-Type")?.includes("application/json"))throw new Error("工作台服务尚未就绪，请刷新。");
   const content=await answer.json();
   if(!answer.ok)throw new Error(content.error || "请求失败，请稍后重试。");
   return content;
@@ -44,7 +44,7 @@ function renderTemplate(id) {
 }
 function heading(page) {
   $("page").textContent=names[page] || names.home;
-  document.title=$("page").textContent+" · BC009";
+  document.title=$("page").textContent+" · "+(data.project || "nextNEOpi");
   document.querySelectorAll("[data-page]").forEach(a=>{
     if(a.dataset.page===page)a.setAttribute("aria-current","page");
     else a.removeAttribute("aria-current");
@@ -52,9 +52,9 @@ function heading(page) {
 }
 function recent(section,all=false) {
   const header=div("between",el("h2","",all?"本地复核记录":"最近任务"));
-  if(!all)header.append(link("查看全部 →",base+"?view=projects","text"));
+  if(!all)header.append(link("查看全部 →",base+"?view=sessions","text"));
   const list=div("recent-list");
-  const jobs=desk.recent.slice(0,all ? 80 : 5);
+  const jobs=desk.recent.filter(job=>job.engine==="codex").slice(0,all ? 80 : 5);
   for(const job of jobs){
     const a=link("",url(job.id),"recent");
     a.append(div("recent-icon",icon(job.engine==="codex"?"branch":"clock")),
@@ -96,9 +96,10 @@ function start() {
   for(const t of rows())scopeGroup.append(new Option("#"+t.number+" "+t.label,t.id));
   scope.append(scopeGroup);
   scope.value=use.scope || match?.id || "auto";
+  if(!scope.value)scope.value="auto";
   field.value=use.goal ?? (match ? "复核"+match.label+"的历史证据和验收判断。" : "");
   engine.options[0].disabled=!desk.live;
-  engine.value=use.engine || (desk.live ? "codex" : "archive");
+  engine.value="codex";
   $("confirm").checked=use.confirm===true;
   function configure() {
     const count=selectedIn(list).length;
@@ -152,9 +153,9 @@ function start() {
   field.oninput=scope.onchange=preview;
   preview();
   for(const [ic,label,text] of [
-    ["branch","复核全部 67 项",data.sample],
-    ["shield","解释 10 项分歧","复核首轮盲审与历史验收存在分歧的 10 项，说明哪些还需要人工核对。"],
-    ["layers","查看记忆如何补证","复核首轮证据不足的 13 项，哪些可以用项目记忆补证？"],
+    ["branch","复核全部 "+rows().length+" 项","复核全部任务，列出证据缺口。"],
+    ["shield","复核 HLA 汇总","复核 HLA 汇总的证据和判定依据。"],
+    ["layers","复核 RNA 表达比对","复核 RNA 表达比对的输出，列出还缺少的证据。"],
   ]){
     const b=btn(label,"example",()=>{field.value=text;scope.value="auto";field.focus();preview();});
     b.prepend(icon(ic));main.querySelector(".examples").append(b);
@@ -171,7 +172,7 @@ function start() {
     }catch(e){error(e);$("send").disabled=false;}
   };
   recent(main.querySelector(".recents"));
-  $("rail-content").replaceChildren(div("rail-project",tiny("当前项目"),strong("BC009"),p("67 项历史任务 · 139 条事实"),
+  $("rail-content").replaceChildren(div("rail-project",tiny("当前项目"),strong(data.project || "nextNEOpi"),p("复查存档证据"),
     link("查看验收结果 →",base+"?view=results","text")));
   if(draft){field.focus();if(use.configure)$("options").click();}
 }
@@ -179,18 +180,7 @@ function start() {
 function collection(page) {
   const box=div("collection",el("h1","",names[page]));
   main.replaceChildren(box);
-  if(page==="projects"){
-    const checks=rows().map(t=>t.comparison);
-    const accuracy=label=>checks.filter(r=>r.accuracy_verdict===label).length;
-    const units=Object.values(data.timing_units);
-    const time=label=>units.filter(u=>u.verdict===label).length;
-    box.append(div("project-cover",strong("BC009 · "+checks.length+" 项"),
-      p("准确性　"+accuracy("通过")+" 项通过，含 "+checks.filter(r=>r.accuracy_note).length+" 项带备注，"+
-        accuracy("证据有限")+" 项证据有限，"+accuracy("未通过")+" 项未通过"),
-      p("耗时　"+units.length+" 组，"+time("通过")+" 组通过，"+time("慢于原版")+" 组慢于原版，"+
-        time("待复测")+" 组待复测，"+time("仅空例")+" 组仅空例。另有 "+checks.filter(r=>!r.timing.unit).length+" 项缺基准。"),
-      div("links",link("验收结果",base+"?view=results","primary"),link("耗时对比",base+"?view=results&mode=time","secondary"),link("新建复核",base,"secondary"),link("历史验收","/orchestration?view=acceptance","secondary"),
-        link("首轮盲审","/orchestration?view=blind","secondary"),link("病例报告","/reports","secondary"))));
+  if(page==="sessions"){
     recent(box,true);
   }else if(page==="memory"){
     box.append(p("选择本机后续任务默认可以使用的查证办法。历史结论不会写入记忆，每次都重新核对证据。","muted"));
@@ -204,12 +194,12 @@ function collection(page) {
         info.textContent="本浏览器已保存，后续默认启用 "+keys.length+" 条。";
       }catch{error(new Error("浏览器禁止存储，仍可在新任务中调整选项。"));}
     });
-    box.append(list,div("links",save,link("新建任务 →",base,"text"),info));
+    box.append(list,div("links",save,link("新建复核 →",base+"?view=review","text"),info));
   }else{
-    box.append(p("按任务查看历史方法、互补价值与限制。"+data.repositories.length+" 个仓库仅作调研参考。","muted"));
+    box.append(p("按任务查阅方法及适用范围。"+data.repositories.length+" 个仓库仅作调研参考。","muted"));
     const items=div("catalog-list"), note=div("catalog-detail");
     function show(t){
-      note.replaceChildren(el("h2","",t.label),tiny(t.task),methodCard(data,t),link("复核此节点 →",base+"?task="+t.id,"primary"));
+      note.replaceChildren(el("h2","",t.label),tiny(t.task),methodCard(data,t),link("查看验收依据 →",base+"?view=results&task="+encodeURIComponent(t.task),"primary"));
       for(const b of items.children)b.classList.toggle("chosen",b.dataset.ref===t.id);
     }
     function render(query=""){
@@ -245,9 +235,9 @@ function edit(job,goal,scope,configured=true) {
   clearTimeout(timer);
   draft = {goal:goal || job.goal,engine:job.engine,scope:scope || job.scope,enabled:job.enabled,confirm:job.confirm,configure:configured};
   document.body.classList.remove("inspect-open","session");
-  history.pushState(null,"",base);
-  heading("home");
-  start();
+  history.pushState(null,"",base+"?view=review");
+  heading("review");
+  review();
 }
 function describe(text) {
   const body=el("p","description");
@@ -316,7 +306,7 @@ function outcome(job) {
   if(c.guard)content.append(btn(c.guard+" 项缺少改判依据，已暂缓支持 →","text",()=>openPanel("map",null,"guard")));
   if(c.held)content.append(p("待核项目中，"+c.insufficient+" 项证据不足，"+c.different+" 项明确不一致，"+c.review+" 项需复核口径。","muted"));
   const download=link("导出本次记录","/api/desk/"+job.id,"text");
-  download.download="BC009-review-"+job.id.slice(0,8)+".json";
+  download.download="review-"+job.id.slice(0,8)+".json";
   content.append(div("pills",btn("查看待核项目 →","text",()=>openPanel("map",null,"held")),download,
     link("管理项目记忆","/workbench?view=memory","text")));
   return content;
@@ -418,7 +408,7 @@ function update(job) {
   $("operations").replaceChildren();
   if(job.status==="working")$("operations").append(btn("暂停","secondary",()=>change("pause")));
   if(job.status==="paused" || job.status==="failed")$("operations").append(btn("继续","secondary",()=>change("resume")));
-  $("operations").append(btn("调整方案","secondary",()=>edit(job)));
+  if(desk.live)$("operations").append(btn("调整方案","secondary",()=>edit(job)));
   const hit=job.ids.find(k=>job.receipts?.[k]?.fact);
   if(initial){
     view.key=job.ids.find(k=>[k,data.rows[k].task].includes(params.get("task"))) || hit || job.plan?.focus[0] || job.ids[0];
@@ -453,7 +443,7 @@ function session(job){
   document.body.classList.add("session");
   renderTemplate("workspace");
   $("page").textContent="任务复核";
-  document.title="双 Agent 复核 · BC009";
+  document.title="双 Agent 复核 · "+(data.project || "nextNEOpi");
   $("fold").onclick=()=>document.body.classList.remove("inspect-open");
   main.querySelector(".peek").onclick=()=>document.body.classList.add("inspect-open");
   $("follow").onsubmit=event=>{
@@ -472,30 +462,125 @@ function session(job){
   update(job);
 }
 
-async function init() {
-  if(["#published","#original-reports","#analysis-history"].includes(location.hash)){
-    location.replace("/reports"+location.hash);return;
-  }
-  [data,desk]=await Promise.all([api("/library"),api()]);
-  const page=params.get("view");
-  const key=params.get("session");
-  heading(page||"home");
-  if(key)return session(await api("/"+key));
-  if(page==="results"){
-    const {renderResults}=await import("/workbench-results.js");
-    return renderResults(main,rows(),data,params);
-  }
-  if(page==="effect"){
-    const old=desk.recent.find(r=>r.status==="done"&&r.ids.length===67);
-    if(old){
-      params.set("tab","memory");
-      params.set("session",old.id);
-      params.delete("view");
-      location.replace(base+"?"+params); return;
-    }
-  }
-  if(["methods","projects","memory"].includes(page))collection(page);
-  else start();
+const results = base+"?view=results";
+const latest = () => rows().map(t=>t.comparison.date).filter(Boolean).sort().at(-1);
+function findTask() {
+  const form=el("form","lookup");
+  const input=el("input");
+  input.type="search";
+  input.placeholder="搜索模块或编号，如 STAR";
+  input.setAttribute("aria-label","查找模块");
+  const submit=el("button","primary","查看结果");
+  submit.type="submit";
+  form.append(icon("search"),input,submit);
+  form.onsubmit=e=>{
+    e.preventDefault();
+    const q=input.value.trim();
+    const t=rows().find(t=>t.task===q || t.number===Number(q));
+    location.assign(results+(t?"&task="+encodeURIComponent(t.task):q?"&q="+encodeURIComponent(q):""));
+  };
+  return form;
 }
+function summaryCard(title,number,description,href,symbol,tone="") {
+  const a=link("",href,"overview-link "+tone);
+  a.append(div("between",div("overview-label",icon(symbol),title),icon("chevron")),
+           strong(number),p(description));
+  return a;
+}
+function mmss(value) {
+  const sec=Math.round(value);
+  return [Math.floor(sec/60),sec%60].map(v=>String(v).padStart(2,"0")).join(":");
+}
+function overview() {
+  const list=rows(), counts=key=>list.filter(t=>t.comparison.accuracy_verdict===key).length;
+  const units=data.tests || [];
+  const passed=units.filter(t=>t.speedup>1).length;
+  const day=data.observed.slice(0,10), snap=data.benchmarks;
+  const intro=div("between overview-title",div("",el("h1","","项目概览"),
+        p("工作台 "+data.workbench+"　·　最近复核 "+data.date,"muted")),findTask());
+  const cards=div("overview-grid",
+    summaryCard("准确性通过",counts("通过")+" / "+list.length+" 项","查看逐项结果与差异备注",results,"shield"),
+    summaryCard("证据有限",counts("证据有限")+" 项","查看缺少的文件或验证条件",results+"&accuracy=limited","files","attention"),
+    summaryCard("模块复测提速",passed+" / "+units.length+" 组","同一输入，比较优化前后",results+"&mode=time","clock"));
+  const wall=link("",results+"&mode=timeline","wall-link");
+  wall.append(icon("branch"),strong("复测甘特图"),el("span","",day+" 模块复测的实际起止时间"),icon("chevron"));
+  const box=div("collection overview",intro,cards);
+  if(snap?.rows?.length){
+    const body=el("tbody");
+    for(const r of snap.rows){
+      const ratio=r.before/r.after;
+      const bar=el("progress");
+      bar.max=Math.max(...snap.rows.map(x=>x.before/x.after));
+      bar.value=ratio;
+      bar.setAttribute("aria-label","提速 "+ratio.toFixed(2)+" 倍");
+      const name=link(r.label,results+"&task="+encodeURIComponent(r.task),"bench-link");
+      const note=disclosure("结果一致",p(r.check),tiny("基准 "+r.baseline+" · 合入 "+r.release));
+      body.append(el("tr","",el("th","",name,tiny(r.range)),el("td","",mmss(r.before)),
+        el("td","",strong(mmss(r.after))),el("td","",div("ratio-cell",bar,strong(ratio.toFixed(2)+"×"))),
+        el("td","",note)));
+    }
+    const table=el("table","bench-table",el("thead","",el("tr","",...["模块与范围","优化前","优化后","加速比","输出核对"].map(s=>el("th","",s)))),body);
+    const section=el("section","bench-section",
+      div("between",el("h2","","最新单模块加速"),tiny(snap.date+"　·　分:秒")),
+      p("同一病例全量输入，比较重构版优化前后。点击模块看验收依据，展开「结果一致」看核对范围。","muted"),
+      div("bench-wrap",table));
+    section.id="benchmarks";
+    box.append(section);
+  }
+  box.append(wall);
+  main.replaceChildren(box);
+  if(location.hash==="#benchmarks")$("benchmarks")?.scrollIntoView();
+}
+function review(){
+  if(desk.live && desk.available) return start();
+  const list=rows().filter(t=>t.comparison.accuracy_verdict!=="通过");
+  const box=div("collection overview",el("h1","","待核任务"),
+    p("输入任务名查询结果，或点击下面的项目查看待补证据。当前仅查询已验收的记录。","muted"),
+    findTask(),el("h2","","共 "+list.length+" 项"));
+  for(const t of list){
+    const a=link("",results+"&task="+encodeURIComponent(t.task),"review-row");
+    a.append(strong(t.number+"　"+t.label),p(t.comparison.accuracy_gap?.needed||t.comparison.detail),icon("chevron"));
+    box.append(a);
+  }
+  main.replaceChildren(box);
+}
+async function init() {
+  [data,desk]=await Promise.all([api("/library"),api()]);
+  const project=data.project || "nextNEOpi";
+  for(const node of document.querySelectorAll("[data-project]"))node.textContent=project;
+  $("project-initials").textContent=project.slice(0,2).toUpperCase();
+  const key=params.get("session");
+  const page=params.get("view");
+  const live=desk.live && desk.available;
+  document.querySelector('[data-page="memory"]').hidden=!live;
+  if(!live){
+    names.review="待核任务";
+    const nav=document.querySelector('[data-page="review"]');
+    nav.replaceChildren(icon("search"),names.review);
+  }
+  if(key && !live) {
+    const task=params.get("task");
+    location.replace(results+(task?"&task="+encodeURIComponent(task):""));
+    return;
+  }
+  if(key) {
+    heading("review");
+    return session(await api("/"+key));
+  }
+  if(page==="results" || (!page && params.has("task"))){
+    const {renderResults}=await import("/workbench-results.js");
+    await renderResults(main,params,data);
+    const selected=new URL(location.href).searchParams.get("mode");
+    heading(["time","timeline","tasks","agent"].includes(selected)?selected:"results");
+    return;
+  }
+  if(page==="review"){ heading(page);return review(); }
+  if(page==="methods" || (live && ["memory","sessions"].includes(page))){
+    heading(page);return collection(page);
+  }
+  heading("home");
+  overview();
+}
+
 window.addEventListener("popstate",()=>location.reload());
 init().catch(e=>{main.replaceChildren(div("collection",el("h2","","当前记录暂时无法打开"),p(e.message),link("返回科研工作台",base,"text")));});

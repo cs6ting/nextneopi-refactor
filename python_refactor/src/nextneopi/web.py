@@ -40,6 +40,7 @@ from .web_evidence import demo_evidence, published_evidence
 from .web_inputs import UploadError, receive_upload, stage_example
 from .web_trace import case_trace
 from .workbench import library, preview
+from .web_site import canonical as site_url, display_library, trial_records
 from .workbench_sessions import ReviewDesk
 from .workflows import build_plan
 
@@ -59,8 +60,6 @@ ASSETS = {
     "/orchestration": ("orchestration.html", "text/html; charset=utf-8"),
     "/orchestration.js": ("orchestration.js", "text/javascript; charset=utf-8"),
     "/workflow-map.js": ("workflow-map.js", "text/javascript; charset=utf-8"),
-    "/blind-review.js": ("blind-review.js", "text/javascript; charset=utf-8"),
-    "/blind-review.css": ("blind-review.css", "text/css; charset=utf-8"),
     "/orchestration.css": ("orchestration.css", "text/css; charset=utf-8"),
     "/inputs": ("inputs.html", "text/html; charset=utf-8"),
     "/inputs.js": ("inputs.js", "text/javascript; charset=utf-8"),
@@ -628,7 +627,11 @@ class WebHandler(BaseHTTPRequestHandler):
                     return self.send_json({"live": desk.live, "recent": desk.recent(),
                                            "available": orchestration_available()})
                 if segments == ["library"]:
-                    return self.send_json(library())
+                    snapshot = RESEARCH_DATA / "module_benchmarks.json"
+                    data = library()
+                    if snapshot.is_file():
+                        data = {**data, "benchmarks": json.loads(snapshot.read_bytes())}
+                    return self.send_json(display_library(data))
                 if len(segments) == 1:
                     return self.send_json(desk.read(segments[0]))
             elif self.headers.get("X-Review-Desk") == "1":
@@ -716,10 +719,17 @@ class WebHandler(BaseHTTPRequestHandler):
     def get(self, path: str, query: str = "") -> None:
         service = self.server.service
         local_review = (RESEARCH_DATA / "validation.json").is_file()
-        if (path == "/" and service.preview_only and "run" not in parse_qs(query)) or (
-            path == "/orchestration" and parse_qs(query).get("view") == ["effect"]
-        ):
-            path = "/workbench" if local_review else "/"
+        if local_review and service.preview_only:
+            target = None if path == "/" and not query else site_url(path, parse_qs(query, keep_blank_values=True), live=service.desk.live)
+            if target:
+                return self.send_content(HTTPStatus.FOUND, b"", "text/plain", Location=target)
+            if path == "/":
+                path = "/workbench"
+            if path in ASSETS and not (path.startswith("/workbench") or path == "/review-panels.js"):
+                raise APIError(HTTPStatus.NOT_FOUND, "此页面已停用，请进入新版工作台。")
+        elif path.rstrip("/") == "/orchestration" and parse_qs(query).get("view", [""])[0] in {"acceptance", "blind", "research", "effect"}:
+            return self.send_content(HTTPStatus.FOUND, b"", "text/plain",
+                                     Location=site_url(path, parse_qs(query)))
         if not local_review and (path == "/workbench" or path.startswith(("/api/desk", "/api/research"))):
             raise APIError(HTTPStatus.NOT_FOUND, "当前安装未包含本地验收档案。")
         segments = path.split("/")
@@ -750,6 +760,8 @@ class WebHandler(BaseHTTPRequestHandler):
         elif len(segments) == 4 and segments[1] == "examples" and all(IDENTIFIER.fullmatch(value) for value in segments[2:]):
             name, mime = USER_PAGE
             self.send_content(HTTPStatus.OK, (UI / name).read_bytes(), mime)
+        elif path == "/api/current/trials" and local_review:
+            self.send_json(trial_records(library()))
         elif path == "/api/blind-review":
             self.send_json(blind_review())
         elif path == "/api/agent-effect":

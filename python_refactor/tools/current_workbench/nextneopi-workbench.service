@@ -1,0 +1,19 @@
+[Unit]
+Description=nextNEOpi verified workbench
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/nextneopi-workbench/current
+ExecStart=/usr/bin/python3 -IB web_site.py --data results.json --socket %t/nextneopi-workbench/http.sock
+RuntimeDirectory=nextneopi-workbench
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=3s
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

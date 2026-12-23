@@ -82,6 +82,10 @@ GPU 仅计算批量的单精度前向递推。小窗口、超过 160 个碱基�
 
 [评分入口](src/nextneopi/nvscore.py) · [GPU 实现](src/nextneopi/nvscore_gpu.py) · [回归测试](tests/test_nvscore_resident.py)
 
+## 只读验收工作台
+
+工作台提供任务查询、验收结果、依赖关系、复测计时和 CSV 导出。旧验收页面已移除。服务与运行分析的接口分离，数据由项目工作区独立提供。参见[部署、验证和更新](tools/current_workbench/README.md)。
+
 ## 环境与适用范围
 
 - Python 3.11，Linux 计算节点，项目依赖见 [pyproject.toml](pyproject.toml) 和 [uv.lock](uv.lock)。运行端需要兼容的 Rust、C++17 编译器和数值库。BGZF 修剪需要 libdeflate 开发文件。Sequenza 在处理器支持 AVX-512F 且编译成功时启用矢量内核。

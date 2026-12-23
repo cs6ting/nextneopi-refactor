@@ -6,7 +6,6 @@
   <title>流程编排 · nextNEOpi</title>
   <link rel="stylesheet" href="/analysis.css">
   <link rel="stylesheet" href="/orchestration.css">
-  <link rel="stylesheet" href="/blind-review.css">
   <script src="/orchestration.js" type="module"></script>
 </head>
 <body class="workbench workspace-orchestration" data-workspace-view="overview">
@@ -24,9 +23,7 @@
       <p class="workbench-nav-label">流程与证据</p>
       <a href="/orchestration" data-workspace-link="overview" aria-current="page">流程编排</a>
       <a href="/orchestration?view=tasks" data-workspace-link="tasks">流程任务图</a>
-      <a href="/orchestration?view=research" data-workspace-link="research">任务调研</a>
-      <a href="/orchestration?view=acceptance" data-workspace-link="acceptance">本地验收</a>
-      <a href="/orchestration?view=blind" data-workspace-link="blind">验收盲测</a>
+      <a href="/workbench?view=results" data-workspace-link="results">准确性验收</a>
     </nav>
     <div class="workbench-local"><span aria-hidden="true"></span>本地工作区</div>
   </aside>
@@ -35,20 +32,15 @@
     <header class="workspace-heading">
       <div>
         <h1 id="page-title">流程编排</h1>
-        <p id="workspace-description">查看历史编排、调研依据与待核查项。</p>
+        <p id="workspace-description">按模块编排计划，核对提交的证据。</p>
       </div>
       <a class="primary workspace-primary" id="new-plan-link" href="/orchestration?view=plan">新建编排</a>
     </header>
     <nav class="workspace-tabs" aria-label="编排工作区">
-      <a href="/orchestration" data-view-tab="overview" aria-current="page">概览</a>
       <a href="/orchestration?view=plan" data-view-tab="plan">编排与复核</a>
       <a href="/orchestration?view=tasks" data-view-tab="tasks">任务图</a>
-      <a href="/orchestration?view=research" data-view-tab="research">任务调研</a>
-      <a href="/orchestration?view=acceptance" data-view-tab="acceptance">本地验收</a>
-      <a href="/orchestration?view=blind" data-view-tab="blind">验收盲测</a>
+      <a href="/workbench?view=results" data-view-tab="results">准确性验收</a>
     </nav>
-    <section id="research-metrics" class="workspace-metrics" aria-label="资料快照统计" hidden></section>
-    <p id="research-meta" class="muted workspace-meta" hidden></p>
     <p id="orch-boundary" class="orch-boundary" hidden>根据目标生成计划，复核已提供的证据。此界面不启动生信计算，未配置模型时使用规则。</p>
     <ol class="orch-flow" id="orch-flow" aria-label="编排节点" hidden>
       <li><span class="orch-step-mark" aria-hidden="true"></span><strong>编排计划</strong><small>未开始</small></li>
@@ -80,47 +72,7 @@
     </div>
 
     <p id="map-unavailable" class="card muted" hidden>暂无可用的任务图。</p>
-    <section id="blind-view" hidden aria-label="Codex 验收盲测">
-      <p id="blind-message" role="status">正在读取已封存的盲测结果…</p>
-    </section>
-
-    <section id="research-view" hidden aria-labelledby="research-title">
-      <div class="workspace-section-heading">
-        <h2 id="research-title">任务调研</h2>
-        <a id="research-export" class="secondary workspace-secondary" href="/api/research/export.csv" download hidden>导出 CSV</a>
-      </div>
-      <p id="research-message" class="card muted" role="status">正在读取本地资料快照…</p>
-      <div id="research-content" hidden>
-        <div class="card research-filters" role="group" aria-label="任务筛选">
-          <label>搜索任务或仓库<input id="research-query" type="search" placeholder="如 Arriba、任务编号或仓库名"></label>
-          <label>阶段<select id="research-stage"><option value="">全部阶段</option></select></label>
-          <label>验收范围<select id="research-status">
-            <option value="">全部</option><option value="attention">待核查</option><option value="verified">限定范围通过</option>
-          </select></label>
-        </div>
-        <div class="research-layout">
-          <section id="research-list-panel" class="card research-list-panel" aria-labelledby="research-list-title">
-            <h3 id="research-list-title">任务列表</h3>
-            <p id="research-count" class="muted" role="status"></p>
-            <ul id="research-list" class="workspace-list"></ul>
-          </section>
-          <section id="research-detail" class="card research-detail" aria-label="任务详情"></section>
-        </div>
-        <section id="research-insights" class="card research-insights" hidden></section>
-      </div>
-    </section>
-
     <div class="orch-layout" id="orch-layout">
-      <section id="workspace-overview" class="card workspace-overview" aria-labelledby="overview-title">
-        <div class="orch-heading">
-          <h2 id="overview-title">优先核查</h2>
-          <a href="/orchestration?view=acceptance">查看本地验收</a>
-        </div>
-        <p id="overview-status" class="muted" role="status">正在读取本地资料快照…</p>
-        <ul class="workspace-list" id="overview-attention"></ul>
-        <a class="workspace-report-link" href="/orchestration?view=blind">对照 Codex 盲测与历史结论 <span aria-hidden="true">→</span></a>
-        <a class="workspace-report-link" href="/reports#published">查看已发布病例报告 <span aria-hidden="true">→</span></a>
-      </section>
       <div class="orch-main" id="orch-main" hidden>
         <section class="card" aria-labelledby="configure-title">
           <div class="orch-heading">

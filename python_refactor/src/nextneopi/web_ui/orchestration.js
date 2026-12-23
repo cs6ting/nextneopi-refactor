@@ -36,20 +36,10 @@ let retry;
 
 const rootParams = new URLSearchParams(location.search);
 const viewLabels = {
-  overview: ["流程编排", "查看历史编排、调研依据与待核查项。"],
   plan: ["编排与复核", "为一个模块生成计划，再逐项复核证据。"],
   tasks: ["流程任务图", "查看节点依赖、下游任务和可关联的多方法对照。"],
-  research: ["任务调研", "按任务查看参考仓库、补充调研和适用限制。"],
-  acceptance: ["本地验收", "按任务查看本地验收依据和待核查项。"],
-  blind: ["验收盲测", "隐藏旧结论，由 Codex 独立判断后逐项对照。"],
 };
-let workspaceView = "overview";
-
-function setupResearchView(view) {
-  import("/workflow-map.js").then(({ setupResearch }) => setupResearch(view)).catch(() => {
-    get(view === "overview" ? "overview-status" : "research-message").textContent = "无法加载资料视图，请刷新页面。";
-  });
-}
+let workspaceView = "plan";
 
 function switchView(view) {
   workspaceView = view;
@@ -58,14 +48,7 @@ function switchView(view) {
   get("page-title").textContent = title;
   get("workspace-description").textContent = detail;
   get("new-plan-link").hidden = view === "plan";
-  get("blind-view").hidden = view !== "blind";
-  const research = view === "research" || view === "acceptance";
-  get("research-view").hidden = !research;
-  if (!research && view !== "overview") {
-    get("research-metrics").hidden = get("research-meta").hidden = true;
-  }
-  get("orch-layout").hidden = view !== "overview" && view !== "plan";
-  get("workspace-overview").hidden = view !== "overview";
+  get("orch-layout").hidden = view !== "plan";
   get("orch-main").hidden = view !== "plan";
   get("orch-boundary").hidden = view !== "plan";
   get("orch-flow").hidden = view !== "plan";
@@ -325,11 +308,11 @@ function researchAdvice(research, methods, savedWithPlan = false) {
     : preferred?.label || research.methods?.[research.preferred]?.id || research.preferred;
   const source = savedWithPlan ? "本计划保存的 Codex 调研" : "已保存的 Codex 调研";
   const links = element("div", undefined, "orch-research-links");
-  for (const [view, label] of [["research", "查看调研"], ["acceptance", "查看验收"]]) {
-    const params = new URLSearchParams({ view });
+  {
+    const params = new URLSearchParams({view:"results"});
     if (research.focus_task) params.set("task", research.focus_task);
-    const link = element("a", label);
-    link.href = "/orchestration?" + params;
+    const link = element("a", "查看准确性验收");
+    link.href = "/workbench?" + params;
     links.append(link);
   }
   return [
@@ -755,22 +738,6 @@ get("export-review").addEventListener("click", () => {
 });
 
 const requestedView = rootParams.get("view");
-const initialView = Object.hasOwn(viewLabels, requestedView) ? requestedView :
-  rootParams.has("session") || rootParams.has("module") ? "plan" : rootParams.has("task") ? "tasks" : "overview";
-switchView(initialView);
-if (initialView === "overview" || initialView === "research" || initialView === "acceptance") {
-  setupResearchView(initialView);
-}
-if (initialView === "blind") {
-  get("orch-notice").hidden = true;
-  const download = get("new-plan-link");
-  download.textContent = "导出盲测 CSV";
-  download.href = "/api/blind-review/export.csv";
-  download.download = "blind-review-67.csv";
-  document.title = "验收盲测 · nextNEOpi";
-  import("/blind-review.js").then(({ setupBlind }) => setupBlind()).catch(() => {
-    get("blind-message").textContent = "盲测快照暂时无法读取。请核对本机服务和资料版本后刷新。";
-  });
-} else {
-  loadConfiguration();
-}
+switchView(requestedView === "tasks" || (!requestedView && rootParams.has("task") &&
+    !rootParams.has("module") && !rootParams.has("session")) ? "tasks" : "plan");
+loadConfiguration();

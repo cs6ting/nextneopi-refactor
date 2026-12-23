@@ -406,63 +406,6 @@ a.workspace-metric:hover, .workspace-shortcut:hover { border-color: #8cb7a4; bac
 .workspace-report-link { display: flex; justify-content: space-between; gap: 10px; margin-top: 14px; }
 .workspace-list { list-style: none; margin: 8px 0 0; padding: 0; }
 .workspace-list li + li { margin-top: 5px; }
-[data-workspace-view="research"] #orch-notice, [data-workspace-view="acceptance"] #orch-notice { display: none; }
-.workspace-section-heading { margin-bottom: 10px; }
-.workspace-section-heading h2 { margin: 0; }
-.research-filters {
-  display: grid;
-  grid-template-columns: minmax(0, 1.8fr) repeat(2, minmax(130px, 1fr));
-  gap: 11px;
-  padding: 13px 16px;
-  margin-bottom: 13px;
-}
-.research-filters label { display: grid; gap: 4px; min-width: 0; font-size: .9rem; }
-.research-filters :is(input, select) {
-  min-width: 0;
-  width: 100%;
-  border: 1px solid #acc5b9;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: white;
-  color: var(--ink);
-  font: inherit;
-}
-.research-layout { display: grid; grid-template-columns: minmax(240px, 32%) minmax(0, 1fr); gap: 12px; align-items: start; }
-.research-list-panel h3, .research-detail h3, .research-insights h3 { margin: 0 0 4px; }
-.research-list-panel #research-list { max-height: min(65vh, 620px); overflow: auto; padding: 3px; }
-.research-task {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 7px 10px;
-  width: 100%;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 8px 10px;
-  text-decoration: none;
-  text-align: start;
-  color: var(--ink);
-  background: #f7faf8;
-}
-.research-task:is(:hover, [aria-pressed="true"]) { background: var(--soft); border-color: #9bbfad; }
-.research-task > span:first-child { min-width: 0; }
-.research-task strong { display: block; font-size: .93rem; }
-.research-task small { color: var(--muted); font-size: .79rem; }
-.research-task .orch-pill { font-size: .77rem; flex: 0 1 auto; }
-.research-task-title code { color: var(--muted); overflow-wrap: anywhere; }
-.research-badges, .research-repo-heading { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin: 10px 0; }
-.research-detail-block { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 12px; }
-.research-detail-block h4, .research-insight h4 { margin: 0 0 7px; }
-.research-facts { margin: 0; }
-.research-facts > div { display: grid; grid-template-columns: minmax(76px, 23%) minmax(0, 1fr); gap: 9px; padding-block: 4px; }
-.research-facts dt { color: var(--muted); font-size: .86rem; }
-.research-facts dd { margin: 0; white-space: pre-line; line-height: 1.6; }
-.research-repo { padding: 10px; border: 1px solid var(--line); border-radius: 9px; margin-top: 8px; }
-.research-repo-heading { margin-top: 0; }
-.research-repo small, .research-repo > a { display: inline-block; margin: 4px 8px 0 0; }
-.research-insights { margin-top: 13px; }
-.research-insight { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; }
-.research-inline { border: 0; background: none; color: var(--green); text-decoration: underline; padding: 5px 10px 5px 0; }
 .orch-research-advice {
   margin: 12px 0;
   padding: 12px;
@@ -475,7 +418,6 @@ a.workspace-metric:hover, .workspace-shortcut:hover { border-color: #8cb7a4; bac
 .orch-research-advice h3 { margin: 0 0 6px; font-size: 1rem; }
 .orch-research-advice .orch-facts { margin: 0; }
 .orch-research-links { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font-size: .9rem; }
-.research-list-panel, .research-detail { scroll-margin-block-start: 12px; }
 
 @media (max-width: 860px) {
   .workbench { display: block; }
@@ -487,8 +429,6 @@ a.workspace-metric:hover, .workspace-shortcut:hover { border-color: #8cb7a4; bac
 }
 @media (max-width: 620px) {
   .workspace-metrics, .workbench-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .research-filters, .research-layout { grid-template-columns: minmax(0, 1fr); }
-  .research-list-panel #research-list { max-height: 14rem; }
   .workspace-tabs a { padding: 6px 8px; font-size: .85rem; }
   .workspace-overview { grid-row: 1; }
   .workspace-heading { margin-top: 16px; }

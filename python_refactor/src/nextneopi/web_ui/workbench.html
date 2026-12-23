@@ -4,7 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>科研工作台 · nextNEOpi</title>
-  <script src="./workbench-entry.js"></script>
+  <link rel="preload" as="fetch" crossorigin href="/api/desk/library">
+  <link rel="preload" as="fetch" crossorigin href="/api/desk">
+  <link rel="modulepreload" href="/review-panels.js">
+  <link rel="modulepreload" href="/workbench-results.js">
+  <script defer src="./workbench-entry.js"></script>
   <link rel="stylesheet" href="/workbench.css">
   <script type="module" src="/workbench.js"></script>
 </head>
@@ -18,30 +22,32 @@
       </svg>
       nextNEOpi
     </a>
-    <a class="new primary" href="/workbench"><i data-icon="plus"></i>新建任务</a>
     <nav aria-label="工作区">
-      <a data-page="home" href="/workbench"><i data-icon="grid"></i>科研工作台</a>
-      <a data-page="results" href="/workbench?view=results"><i data-icon="shield"></i>验收结果</a>
-      <a data-page="projects" href="/workbench?view=projects"><i data-icon="folder"></i>项目管理</a>
+      <a data-page="home" href="/workbench"><i data-icon="grid"></i>项目概览</a>
+      <a data-page="results" href="/workbench?view=results"><i data-icon="shield"></i>准确性验收</a>
+      <a data-page="time" href="/workbench?view=results&amp;mode=time"><i data-icon="clock"></i>模块提速</a>
+      <a data-page="timeline" href="/workbench?view=results&amp;mode=timeline"><i data-icon="branch"></i>复测甘特图</a>
+      <a data-page="tasks" href="/workbench?view=results&amp;mode=tasks"><i data-icon="branch"></i>流程任务图</a>
+      <a data-page="agent" href="/workbench?view=results&amp;mode=agent&amp;task=reference"><i data-icon="shield"></i>智能体查证</a>
+      <div class="nav-section">复核工具</div>
+      <a data-page="review" href="/workbench?view=review"><i data-icon="search"></i>复核助手</a>
       <a data-page="methods" href="/workbench?view=methods"><i data-icon="book"></i>方法库</a>
-      <a data-page="memory" href="/workbench?view=memory"><i data-icon="layers"></i>记忆库</a>
+      <a data-page="memory" hidden href="/workbench?view=memory"><i data-icon="layers"></i>记忆库</a>
     </nav>
     <div id="rail-content"></div>
     <footer>
-      <a href="/reports"><i data-icon="files"></i>历史报告</a>
-      <a href="/orchestration"><i data-icon="branch"></i>原流程工具</a>
-      <div class="profile"><span>BC</span><div><strong>BC009</strong><small>本地工作区</small></div></div>
+      <div class="profile"><span id="project-initials">NE</span><div><strong data-project>nextNEOpi</strong><small>验收工作区</small></div></div>
     </footer>
   </aside>
   <button hidden id="mask" aria-label="关闭主菜单"></button>
   <div id="shell">
     <header class="top">
       <button aria-label="主菜单" aria-expanded="false" aria-controls="rail" id="menu"><i data-icon="menu"></i></button>
-      <a href="/workbench?view=projects">BC009</a><i data-icon="chevron"></i><strong id="page">科研工作台</strong>
-      <span class="right"><i data-icon="shield"></i>历史复核<span> · 计算已关闭</span></span>
+      <a href="/workbench" data-project>nextNEOpi</a><i data-icon="chevron"></i><strong id="page">科研工作台</strong>
+      <span class="right"><i data-icon="shield"></i>重构新版<span> · 只读验收</span></span>
     </header>
     <div id="alert" role="alert" hidden></div>
-    <main id="main"><p class="loading" role="status">正在核对本地历史记录… 若直接打开了 HTML 文件，请<a class="inline-ref" href="http://127.0.0.1:8765/workbench?view=results">进入本机验收结果页</a>。</p></main>
+    <main id="main"><p class="loading" role="status">正在加载最新验收结果… <a class="inline-ref" href="http://127.0.0.1:8765/workbench">进入工作台</a></p></main>
   </div>
   <template id="start">
     <div class="start">
@@ -58,8 +64,8 @@
           <g fill="#15977b"><circle cx="53" cy="46" r="3.5"/><circle cx="53" cy="12" r="3.5"/><circle cx="87" cy="30" r="7" stroke="#d9f6eb" stroke-width="3.5"/></g>
           <g fill="#536fc1"><circle cx="195" cy="48" r="3.5"/><circle cx="197" cy="12" r="3.5"/><circle cx="157" cy="30" r="7" stroke="#e2e9ff" stroke-width="3.5"/></g>
         </svg>
-        <h1>这次想复核什么？</h1>
-        <p>编排 Agent 选择查证办法，验收 Agent 独立核对每一项证据。</p>
+        <h1>选择任务，复核已有证据</h1>
+        <p>两位 Agent 复查存档证据，不会重跑流程或改写验收结果。</p>
       </header>
       <form id="compose">
         <div class="prompt">
@@ -68,13 +74,9 @@
             <label class="tool"><i data-icon="box"></i><select aria-label="复核范围" id="scope">
               <option value="auto">自动识别范围</option>
               <option value="all">全部 67 项</option>
-              <option value="conflict">10 项分歧</option>
-              <option value="missing">13 项证据不足</option>
-              <option value="open">原验收待核 12 项</option>
-              <option value="changed">历史补证改判 3 项</option>
             </select></label>
             <label class="tool"><i data-icon="cpu"></i><select id="engine" aria-label="判断来源">
-              <option value="codex">本机 Codex</option><option value="archive">封存回放</option>
+              <option value="codex">本机 Codex</option>
             </select></label>
             <button class="tool" id="options" type="button" aria-expanded="false" aria-controls="settings"><i data-icon="layers"></i><span></span><i data-icon="down"></i></button>
             <button class="primary send" id="send" type="submit"><span>开始复核</span><i data-icon="arrow"></i></button>
