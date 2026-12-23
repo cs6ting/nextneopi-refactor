@@ -4,6 +4,7 @@ from argparse import Namespace
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from functools import partial
+from hashlib import sha256
 from itertools import groupby
 import json
 from multiprocessing import get_context
@@ -26,6 +27,7 @@ from .mutect_filter import filter_somatic_calls
 from .mutect_shards import call_somatic_shard
 from .mutect_wgs import WGS_TILE_SIZE
 from .native_runtime import Runtime
+from .pair_hmm_batch import run_cuda_shard
 from .read_orientation import write_orientation_priors
 from .read_phasing import write_read_phasing
 from .realigned_bam import write_realigned_bam
@@ -82,6 +84,11 @@ def mutect(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, out
     if tile_size is not None and tile_size < 1:
         raise ValueError("options.mutect_wgs_tile_size must be positive")
     single_precision = bool(rt.options.get("mutect_single_precision", not wgs))
+    device = rt.options.get("mutect_pairhmm_device", "cpu")
+    if device not in ("cpu", "cuda-fp32"):
+        raise ValueError("Expected cpu or cuda-fp32 for mutect_pairhmm_device")
+    if device == "cuda-fp32" and (wgs or not single_precision or not python_engine):
+        raise ValueError("CUDA PairHMM requires the Python WES single-precision Mutect2 engine")
     workers = rt.options.get("variant_shard_workers", 1)
     tumor_sample, normal_sample = f"{case}_tumor", f"{case}_normal"
     shard_pool = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) if python_engine and workers > 1 else None
@@ -95,6 +102,8 @@ def mutect(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, out
                           panel=rt.paths.get("pon"), germline=rt.path("germline_sites"), orientation=orientation,
                           combined_downsampling=combined_downsampling, single_precision=single_precision,
                           wgs_tile_size=tile_size)
+            if device == "cuda-fp32":
+                run = partial(run_cuda_shard, run)
             if shard_pool is None:
                 run()
             else:
@@ -155,6 +164,8 @@ def mutect(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, out
                       "somatic_vcf", "mutect_filter", "mutect_clustering", "mutect_hard_filters",
                       "mutect_filter_threshold", "mutect_probabilities", "mutect_germline", "mutect_evidence",
                       "contamination", "read_orientation", "vcf_shards")
+    if device == "cuda-fp32":
+        python_sources += ("pair_hmm_batch", "pair_hmm_cuda", "pair_hmm_kernel")
     options = {"case": case, "min_ad": rt.options.get("min_ad", 5), "threads": rt.threads, "engine": engine,
                "python_contamination": 1, "python_vcf_merge": 1, "python_orientation_model": 1}
     if audit_activity:
@@ -163,6 +174,12 @@ def mutect(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, out
         options["sources"] = {name: file_stamp(Path(__file__).with_name(f"{name}.py")) for name in python_sources}
         options["combined_downsampling"] = combined_downsampling
         options["single_precision"] = single_precision
+        options["pairhmm_device"] = device
+        if device == "cuda-fp32":
+            options["pairhmm_sha256"] = {
+                name: sha256(Path(__file__).with_name(f"{name}.py").read_bytes()).hexdigest()
+                for name in ("pair_hmm_batch", "pair_hmm_cuda", "pair_hmm_kernel")
+            }
         options["wgs_tile_size"] = tile_size
     with shard_pool if shard_pool is not None else nullcontext():
         execute_artifacts(steps, work / "execution.json", workers=workers, refresh_inputs=True, identity={
@@ -509,8 +526,15 @@ def germline_raw_shards(rt: Runtime, normal: Path, regions: Path, work: Path) ->
     dbsnp = Path(known_sites[0]) if known_sites else stage_known_sites((rt.path("dbsnp"),), work / "references")[0]
     shards = intervals(regions)
     outputs = [work / shard.name / "raw.vcf.gz" for shard in shards]
-    call = partial(call_germline_shard, normal, rt.path("fasta"), dbsnp=dbsnp,
-                   workers=rt.options.get("haplotype_region_workers", 1))
+    region_workers = rt.options.get("haplotype_region_workers", 1)
+    call = partial(call_germline_shard, normal, rt.path("fasta"), dbsnp=dbsnp, workers=region_workers)
+    device = rt.options.get("germline_pairhmm_device", "cpu")
+    if device not in ("cpu", "cuda-fp32"):
+        raise ValueError("Expected cpu or cuda-fp32 for germline_pairhmm_device")
+    if device == "cuda-fp32":
+        if region_workers != 1:
+            raise ValueError("CUDA PairHMM requires one region worker per Germline shard")
+        call = partial(run_cuda_shard, call)
     workers = rt.options.get("variant_shard_workers", 1)
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:

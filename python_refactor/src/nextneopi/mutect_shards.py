@@ -14,6 +14,7 @@ import numpy as np
 import pysam
 
 from .genome_intervals import load_targets
+from . import pair_hmm_batch
 from .germline_pair_hmm import read_prefix_likelihoods as read_likelihoods
 from .germline_pair_hmm import read_single_precision_likelihoods
 from .java_random import JavaRandom
@@ -263,8 +264,11 @@ def _call_window(tumor, normal, reference, contig, lo, hi, length, tumor_name, n
                     if (item := subset_read(read, start + left, start + right, keep_edge_insertions=True)) is not None),
                    key=_assembly_read_order)
     candidates = tuple(candidate.bases.encode("ascii") for candidate in assembled_candidates)
-    scorer = partial(read_single_precision_likelihoods, fused=True) if single_precision else read_likelihoods
-    likelihoods = [scorer(_likelihood_input(read), candidates) for read in reads]
+    if single_precision and pair_hmm_batch.enabled():
+        likelihoods = pair_hmm_batch.score_batch(map(_likelihood_input, reads), candidates)
+    else:
+        scorer = partial(read_single_precision_likelihoods, fused=True) if single_precision else read_likelihoods
+        likelihoods = [scorer(_likelihood_input(read), candidates) for read in reads]
     usable = [(read, scores) for read, scores in zip(reads, likelihoods, strict=True)
               if max(scores) >= -4 * min(2, ceil(0.02 * len(read.bases)))]
     if not usable:

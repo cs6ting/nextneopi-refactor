@@ -18,7 +18,7 @@
 ## 两个版本的结果核对到哪一步
 
 - 服务器用同一份配置和输入清单分别生成两份计划。67 项任务的依赖关系、算法参数和 234 个计划输出路径逐项对应。两个版本各用独立的输出目录。
-- Linux 上 105 项发布测试全部通过。普通 gzip 和 BGZF 两组双端合成小样分别在两个版本运行，解压后的修剪结果和质控报告逐项相同。
+- Linux 上 109 项发布测试全部通过。普通 gzip 和 BGZF 两组双端合成小样分别在两个版本运行，解压后的修剪结果和质控报告逐项相同。
 - **完整病例的结果一致性和耗时还需同输入实测。** 本次运行了独立模块，整例只生成计划。
 
 [启动脚本](tools/pavilion_run.py) · [两版参数](src/nextneopi/release_profiles.py) · [调度差异测试](tests/test_release_profiles.py) · [修剪结果对照测试](tests/test_trim_bgzf.py)
@@ -33,6 +33,29 @@
 同一病例的正常 DNA 和肿瘤 DNA 分别与更新前的发布版比对。重复标记、BAM 和 BAI 均一致，含标签和索引的单模块分别提速 2.14 倍和 2.09 倍。两边都使用 4 线程、64 GiB 配置和同一内存文件系统，主进程峰值内存由约 5 GiB 增至约 10 GiB，临时文件空间另计。未据此推算整例耗时。
 
 [标记逻辑](src/nextneopi/native_duplicates.py) · [排序缓存](src/nextneopi/packed_spill.py) · [回归测试](tests/test_packed_duplicates.py)
+
+## PairHMM 可选 GPU 加速
+
+两种调度模式默认都用 CPU。需要加速时，在原有配置的 `options` 中添加对应项。每一项都能独立启用，与后续的 `nvscore_device` 互不影响。
+
+```yaml
+options:
+  germline_pairhmm_device: cuda-fp32
+  mutect_pairhmm_device: cuda-fp32
+```
+
+在运行分片的 Python 3.11 环境中安装 [NVRTC 依赖](requirements-pairhmm-cuda.txt)，确保 Numba 和 NVIDIA 驱动可用。启动时把这个解释器传给 `--remote-python`。检查计划的 `release.tasks.germline` 和 `release.tasks.mutect2` 是否出现所选参数。回到 CPU 时移除对应项或设为 `cpu`。
+
+GPU 仅计算批量的单精度前向递推。小窗口、超过 160 个碱基的读段等仍走 CPU，极小概率沿用 CPU 双精度复算。显式启用后，GPU 编译或计算错误将中止任务。检查调用量时，可将运行端的 `NEXTNEOPI_PAIRHMM_TRACE` 设为独立可写目录，查看各分片的 `gpu_batches` 和 `gpu_pairs`。
+
+| 同一病例的 40 个分片 | CPU | RTX 4090 与 CPU 协作 | 加速比 |
+|---|---:|---:|---:|
+| Germline 原始调用，不含 NVScore | 25 分 57.08 秒 | 15 分 01.79 秒 | 1.73× |
+| Mutect2 整模块，含合并和过滤 | 25 分 37.45 秒 | 18 分 36.49 秒 | 1.38× |
+
+每项固定 12 个分片进程，复用相同的已校准 BAM。Germline 的 80 个文件和 Mutect2 的 132 个非归档文件逐字节一致。Mutect2 的 41 个压缩包封装字节不同，包内 121 个成员的名称、顺序和内容一致。两项并行计时，单次结果无法推算整例时长。
+
+[批量选择](src/nextneopi/pair_hmm_batch.py) · [GPU 内核](src/nextneopi/pair_hmm_kernel.py) · [回归测试](tests/test_pair_hmm_batch.py)
 
 ## Germline 可选 GPU 评分
 

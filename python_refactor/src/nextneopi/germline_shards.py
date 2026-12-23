@@ -15,6 +15,7 @@ import pysam
 from scipy.special import ndtri
 from scipy.stats import fisher_exact, rankdata
 
+from . import pair_hmm_batch
 from .diploid_genotypes import diploid_likelihoods
 from .genome_intervals import load_targets
 from .germline_activity import scan_germline_activity
@@ -207,6 +208,7 @@ def _window_calls(reads, reference, contig, start, stop, sample, length):
     contig_index = reads.get_tid(contig)
     reference_bases = sequence[first:last].encode("ascii")
     haplotypes = tuple(candidate.bases.encode("ascii") for candidate in candidates)
+    eligible = []
     for read in clipped:
         clipped_read = subset_read(read, left + first, left + last, keep_edge_insertions=True)
         if clipped_read is None:
@@ -216,7 +218,12 @@ def _window_calls(reads, reference, contig, start, stop, sample, length):
         if (features.flags & 0x9) == 0x1 and features.mate_reference_id != contig_index:
             filtered.append(clipped_read)
             continue
-        scores = read_likelihoods(_likelihood_input(clipped_read), haplotypes, fused=True)
+        eligible.append(clipped_read)
+    if pair_hmm_batch.enabled():
+        batches = pair_hmm_batch.score_batch(map(_likelihood_input, eligible), haplotypes)
+    else:
+        batches = (read_likelihoods(_likelihood_input(item), haplotypes, fused=True) for item in eligible)
+    for clipped_read, scores in zip(eligible, batches, strict=True):
         peak = max(scores)
         if peak >= -4 * min(2, ceil(.02 * len(clipped_read.bases))):
             retained.append(clipped_read)

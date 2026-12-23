@@ -2,13 +2,13 @@
   "release": "nextNEOpi Python 0.2.0",
   "channel": "current",
   "source_directory": "src/nextneopi",
-  "source_sha256": "5bcfe1fb8e34f3cc806390c8c7d4269b97c8a27d44b7701cee3bc4796b2dfab4",
-  "package_files": 425,
+  "source_sha256": "dcff85800040705ba465ff7e88e351b6af8c877f06824256f5afaf1b6be57800",
+  "package_files": 428,
   "profiles": [
     "single-thread",
     "multi-thread"
   ],
-  "pipeline_sha256": "5bcfe1fb8e34f3cc806390c8c7d4269b97c8a27d44b7701cee3bc4796b2dfab4",
+  "pipeline_sha256": "dcff85800040705ba465ff7e88e351b6af8c877f06824256f5afaf1b6be57800",
   "launcher_sha256": "ffbd89d209e9e6f45a2b9c8b6ba202482df1a3e36ec17cb9f93ccebc66272a25",
   "pyproject_sha256": "87fb7653706f243ea77d851b60ce8ce57f49d2cc26d547db2717c86d2fd19e2e",
   "lock_sha256": "1c3600734ed94b7d94d6c0c5852abda1f5683168d697b9aa3ec5310b8d734335"
