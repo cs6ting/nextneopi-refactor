@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>科研工作台 · nextNEOpi</title>
+  <script src="./workbench-entry.js"></script>
+  <link rel="stylesheet" href="/workbench.css">
+  <script type="module" src="/workbench.js"></script>
+</head>
+<body>
+  <aside id="rail">
+    <a class="brand" href="/workbench">
+      <svg viewBox="0 0 36 36" width="34" height="34" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="34" height="34" rx="11" fill="#103f40"/>
+        <path d="M9 24V12q0-4 3-1l12 14q3 3 3-1V12" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>
+        <circle cx="9" cy="25" r="3.2" fill="#5de1ad"/><circle cx="27" cy="11" r="3.2" fill="#8adde8"/>
+      </svg>
+      nextNEOpi
+    </a>
+    <a class="new primary" href="/workbench"><i data-icon="plus"></i>新建任务</a>
+    <nav aria-label="工作区">
+      <a data-page="home" href="/workbench"><i data-icon="grid"></i>科研工作台</a>
+      <a data-page="results" href="/workbench?view=results"><i data-icon="shield"></i>验收结果</a>
+      <a data-page="projects" href="/workbench?view=projects"><i data-icon="folder"></i>项目管理</a>
+      <a data-page="methods" href="/workbench?view=methods"><i data-icon="book"></i>方法库</a>
+      <a data-page="memory" href="/workbench?view=memory"><i data-icon="layers"></i>记忆库</a>
+    </nav>
+    <div id="rail-content"></div>
+    <footer>
+      <a href="/reports"><i data-icon="files"></i>历史报告</a>
+      <a href="/orchestration"><i data-icon="branch"></i>原流程工具</a>
+      <div class="profile"><span>BC</span><div><strong>BC009</strong><small>本地工作区</small></div></div>
+    </footer>
+  </aside>
+  <button hidden id="mask" aria-label="关闭主菜单"></button>
+  <div id="shell">
+    <header class="top">
+      <button aria-label="主菜单" aria-expanded="false" aria-controls="rail" id="menu"><i data-icon="menu"></i></button>
+      <a href="/workbench?view=projects">BC009</a><i data-icon="chevron"></i><strong id="page">科研工作台</strong>
+      <span class="right"><i data-icon="shield"></i>历史复核<span> · 计算已关闭</span></span>
+    </header>
+    <div id="alert" role="alert" hidden></div>
+    <main id="main"><p class="loading" role="status">正在核对本地历史记录… 若直接打开了 HTML 文件，请<a class="inline-ref" href="http://127.0.0.1:8765/workbench?view=results">进入本机验收结果页</a>。</p></main>
+  </div>
+  <template id="start">
+    <div class="start">
+      <header class="welcome">
+        <svg class="weave" viewBox="0 0 250 60" aria-hidden="true" fill="none">
+          <defs>
+            <linearGradient id="thread"><stop stop-color="#0ba380" stop-opacity="0"/><stop offset=".28" stop-color="#0e9477"/><stop offset=".79" stop-color="#5976ce"/><stop offset="1" stop-color="#5976ce" stop-opacity="0"/></linearGradient>
+          </defs>
+          <g stroke="url(#thread)" stroke-width="1.65">
+            <path d="M4 46h48C89 46 84 12 118 12s40 36 77 36h54"/>
+            <path d="M4 12h48c37 0 35 36 69 36s37-36 77-36h51"/>
+            <path d="M6 30h240" stroke-dasharray="3 4"/>
+          </g>
+          <g fill="#15977b"><circle cx="53" cy="46" r="3.5"/><circle cx="53" cy="12" r="3.5"/><circle cx="87" cy="30" r="7" stroke="#d9f6eb" stroke-width="3.5"/></g>
+          <g fill="#536fc1"><circle cx="195" cy="48" r="3.5"/><circle cx="197" cy="12" r="3.5"/><circle cx="157" cy="30" r="7" stroke="#e2e9ff" stroke-width="3.5"/></g>
+        </svg>
+        <h1>这次想复核什么？</h1>
+        <p>编排 Agent 选择查证办法，验收 Agent 独立核对每一项证据。</p>
+      </header>
+      <form id="compose">
+        <div class="prompt">
+          <textarea id="goal" aria-label="任务目标" placeholder="描述你想复核的任务，可以输入任务名、编号或需要解释的分歧…" rows="3" required maxlength="500"></textarea>
+          <div class="tools">
+            <label class="tool"><i data-icon="box"></i><select aria-label="复核范围" id="scope">
+              <option value="auto">自动识别范围</option>
+              <option value="all">全部 67 项</option>
+              <option value="conflict">10 项分歧</option>
+              <option value="missing">13 项证据不足</option>
+              <option value="open">原验收待核 12 项</option>
+              <option value="changed">历史补证改判 3 项</option>
+            </select></label>
+            <label class="tool"><i data-icon="cpu"></i><select id="engine" aria-label="判断来源">
+              <option value="codex">本机 Codex</option><option value="archive">封存回放</option>
+            </select></label>
+            <button class="tool" id="options" type="button" aria-expanded="false" aria-controls="settings"><i data-icon="layers"></i><span></span><i data-icon="down"></i></button>
+            <button class="primary send" id="send" type="submit"><span>开始复核</span><i data-icon="arrow"></i></button>
+          </div>
+          <div id="settings" hidden>
+            <div class="between"><strong>本次允许使用的查证办法</strong><button type="button" id="toggle-all" class="text"></button></div>
+            <div class="checklist"></div>
+            <label class="confirm-option"><input type="checkbox" id="confirm"> 计划生成后先暂停，由我确认再查证</label>
+          </div>
+        </div>
+        <p id="scope-preview" role="status" hidden></p>
+        <p id="privacy"></p>
+      </form>
+      <div class="examples" aria-label="填入示例"></div>
+      <section class="recents"></section>
+    </div>
+  </template>
+  <template id="workspace">
+    <div class="workspace">
+      <div class="conversation">
+        <div class="conversation-top">
+          <div><h1>双 Agent 协作</h1><p id="session-meta"></p></div>
+          <div id="operations"></div>
+        </div>
+        <div class="feed" id="feed"></div>
+        <form id="follow">
+          <div><input type="text" aria-label="定位记录或继续提问" maxlength="500" placeholder="输入任务名定位，或带着新问题继续复核…" required>
+            <button type="submit" aria-label="继续" class="primary"><i data-icon="arrow"></i></button></div>
+          <small>输入名称或编号可定位记录。新问题可先调整方案再提交。</small>
+        </form>
+      </div>
+      <section id="inspector" aria-label="查看任务依据" tabindex="-1">
+        <div class="inspector-top"><h2>任务依据</h2><button class="icon-btn" id="fold" aria-label="回到协作记录"><i data-icon="close"></i></button></div>
+        <nav class="tabs" aria-label="任务资料"></nav>
+        <div class="panel-content"></div>
+      </section>
+      <button class="primary peek" type="button"><i data-icon="panel"></i>查看依据</button>
+    </div>
+  </template>
+  <noscript>请启用 JavaScript 查看工作台。</noscript>
+</body>
+</html>

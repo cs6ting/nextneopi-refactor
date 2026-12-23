@@ -3,6 +3,7 @@
 from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import accumulate
 from pathlib import Path
 
@@ -74,47 +75,57 @@ def allele_coverage(alignments: tuple[Path, ...], selected: tuple[str, ...], met
     return _coverage_profiles(_pairing(alignments), selected, metadata, features_path, rna=rna)
 
 
-def panel_coverage(panel, reads, hits, selected, metadata, features_path, *, rna, library=None, library_blocks=None):
+def panel_coverage(panel, reads, hits, selected, metadata, features_path, *, rna, library=None, library_blocks=None, retained=None):
     """Align selected FASTQ evidence in panel coordinates for the same coverage report."""
     wanted = set(selected)
     rescue_libraries = (None if library_blocks is None else
                         tuple(accumulate(library_blocks, lambda previous, current: current or previous)))
 
-    def pairing():
+    def templates():
+        if retained is not None:
+            yield from retained
+            return
         with ExitStack() as resources:
             streams = [resources.enter_context(pysam.FastxFile(str(path))) for path in reads]
             for index, ends in enumerate(zip(*streams, strict=True)):
                 name = _template_name(ends[0].name) if len(ends) == 2 else ends[0].name
-                left = hits[0].get(name, frozenset())
-                right = hits[1].get(name, frozenset()) if len(ends) == 2 else frozenset()
-                common = left & right
-                supported = common or (left | right)
-                target = supported & wanted
-                if not target:
-                    continue
-                category = 0 if common else 2 if left and right else 1
-                sequences = tuple(record.sequence.encode("ascii") for record in ends)
-                aligned = [panel.coverage_placements(sequence, target & alleles)
-                           for sequence, alleles in zip(sequences, (left, right))]
-                active_library = (rescue_libraries[index // YARA_LIBRARY_BATCH]
-                                  if rescue_libraries is not None else library)
-                if active_library is not None and len(aligned) == 2 and common:
-                    for side in (0, 1):
-                        for allele in (common & target) - aligned[side].keys():
-                            anchor = aligned[1 - side].get(allele)
-                            if anchor is not None:
-                                placement = recover_mate(anchor, sequences[side], panel.references[anchor.contig],
-                                                         active_library)
-                                if placement is not None:
-                                    aligned[side][allele] = placement
-                placements = []
-                for record, observed in zip(ends, aligned, strict=True):
-                    positions = {allele: hit.start for allele, hit in observed.items()}
-                    if positions:
-                        mismatched = bool(min(hit.edits for hit in observed.values()))
-                        placements.append((positions, (mismatched, len(record.sequence))))
-                if placements:
-                    yield category, supported, tuple(placements)
+                if any(name in side for side in hits):
+                    yield index, name, tuple(record.sequence.encode("ascii") for record in ends)
+
+    # Mate rescue mutates the result; copy cached placements per occurrence.
+    place = lru_cache(maxsize=32768 if rna else 0)(panel.coverage_placements)
+
+    def pairing():
+        for index, name, sequences in templates():
+            left = hits[0].get(name, frozenset())
+            right = hits[1].get(name, frozenset()) if len(sequences) == 2 else frozenset()
+            common = left & right
+            supported = common or (left | right)
+            target = supported & wanted
+            if not target:
+                continue
+            category = 0 if common else 2 if left and right else 1
+            aligned = [place(sequence, frozenset(target & alleles)).copy()
+                       for sequence, alleles in zip(sequences, (left, right))]
+            active_library = (rescue_libraries[index // YARA_LIBRARY_BATCH]
+                              if rescue_libraries is not None else library)
+            if active_library is not None and len(aligned) == 2 and common:
+                for side in (0, 1):
+                    for allele in (common & target) - aligned[side].keys():
+                        anchor = aligned[1 - side].get(allele)
+                        if anchor is not None:
+                            placement = recover_mate(anchor, sequences[side], panel.references[anchor.contig],
+                                                     active_library)
+                            if placement is not None:
+                                aligned[side][allele] = placement
+            placements = []
+            for sequence, observed in zip(sequences, aligned, strict=True):
+                positions = {allele: hit.start for allele, hit in observed.items()}
+                if positions:
+                    mismatched = bool(min(hit.edits for hit in observed.values()))
+                    placements.append((positions, (mismatched, len(sequence))))
+            if placements:
+                yield category, supported, tuple(placements)
 
     return _coverage_profiles(pairing(), selected, metadata, features_path, rna=rna)
 

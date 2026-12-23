@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from gzip import open as gzip_open
+from hashlib import blake2b
 from itertools import groupby
 from multiprocessing import get_context
 from pathlib import Path
@@ -16,7 +17,7 @@ import numpy as np
 from pysam import AlignmentFile, AlignedSegment, sort
 
 
-_GENE_NAME = re.compile(r'(?:^|;\s*)gene_name "([^"]+)"')
+_GENE_NAME = re.compile(r'(?:^|;)\s*gene_name\s+"([^"]+)"')
 _BIN_SHIFT = 10
 
 
@@ -32,16 +33,18 @@ class GeneAnnotation:
         genes = {}
         reader = gzip_open if gtf.suffix == ".gz" else open
         with reader(gtf, "rt", encoding="utf-8") as stream:
-            for line in stream:
-                if line.startswith("#"):
+            for number, line in enumerate(stream, 1):
+                if line.startswith("#") or not line.strip():
                     continue
                 chrom, _, kind, start, stop, _, strand, _, attributes = line.split("\t", 8)
-                if kind != "exon" or (key := attributes.find('gene_name "')) < 0:
+                if kind != "exon" or (key := attributes.find("gene_name")) < 0:
                     continue
                 upstream = attributes.rfind(";", 0, key)
                 name = _GENE_NAME.search(attributes, max(0, upstream))
                 if name is None:
                     continue
+                if not 1 <= int(start) <= int(stop):
+                    raise ValueError(f"{gtf}:{number}: invalid exon boundaries")
                 gene = genes.setdefault(name[1], len(genes))
                 # Opposite-strand exons contribute separately to the length of a gene name.
                 exons[gene, chrom, strand].append((int(start) - 1, int(stop)))
@@ -98,6 +101,13 @@ def count_expression(bam: Path, annotation: GeneAnnotation, *, paired: bool) -> 
     return counts
 
 
+def _name_fingerprints(names):
+    # Spawned workers have independent Python hash seeds. Only use these
+    # compact, stable IDs to reject the shortcut, never to merge two names.
+    return np.fromiter((int.from_bytes(blake2b(name.encode(), digest_size=8).digest(), "little")
+                        for name in names), dtype=np.uint64, count=len(names))
+
+
 def _coordinate_counts(bam: Path, contig: str, bins, gene_count: int):
     index = GeneAnnotation([], np.empty(0), bins)
     counts = np.zeros(gene_count, dtype=np.int64)
@@ -106,7 +116,7 @@ def _coordinate_counts(bam: Path, contig: str, bins, gene_count: int):
         for read in source.fetch(contig):
             if read.is_unmapped or (read.has_tag("NH") and read.get_tag("NH") > 1):
                 continue
-            if (read.is_secondary or read.is_supplementary or not read.is_paired
+            if (not read.query_name or read.is_secondary or read.is_supplementary or not read.is_paired
                     or (read.next_reference_id == -1 and not read.mate_is_unmapped)):
                 return None
             genes = index.hits(read)
@@ -122,14 +132,23 @@ def _coordinate_counts(bam: Path, contig: str, bins, gene_count: int):
         genes = (first & second) or (first | second)
         if len(genes) == 1:
             counts[genes.pop()] += 1
-    return counts, crossing
+    return counts, crossing, _name_fingerprints(local)
+
+
+def _star_expression_header(header):
+    programs = header.get("PG", ())
+    if any(program.get("PN") == "STAR" for program in programs):
+        return True
+    return ("nextneopi.star_alignment.write_exact_star_pairs profile=expression" in header.get("CO", ())
+            and any(program.get("ID") == "nextneopi-star" and program.get("PN") == "nextneopi-workflow"
+                    for program in programs))
 
 
 def _parallel_star_counts(bam: Path, annotation: GeneAnnotation, threads: int) -> np.ndarray | None:
     with AlignmentFile(str(bam), "rb") as source:
         header = source.header.to_dict()
         if (not source.has_index() or header.get("HD", {}).get("SO") != "coordinate"
-                or not any(program.get("PN") == "STAR" for program in header.get("PG", []))):
+                or not _star_expression_header(header)):
             return None
         contigs = sorted(source.get_index_statistics(), key=lambda item: item.mapped, reverse=True)
     by_contig = defaultdict(dict)
@@ -140,13 +159,16 @@ def _parallel_star_counts(bam: Path, annotation: GeneAnnotation, threads: int) -
     if not work:
         return counts
     crossing = {}
+    groups = []
     with ProcessPoolExecutor(max_workers=min(threads, len(work)), mp_context=get_context("spawn")) as pool:
         batches = [pool.submit(_coordinate_counts, bam, contig, bins, len(counts)) for contig, bins in work]
         for batch in batches:
             partial = batch.result()
             if partial is None:
                 return None
-            local, fragments = partial
+            local, fragments, names = partial
+            if len(names):
+                groups.append(names)
             counts += local
             for name, (first, second) in fragments.items():
                 ends = crossing.get(name)
@@ -155,6 +177,16 @@ def _parallel_star_counts(bam: Path, annotation: GeneAnnotation, threads: int) -
                 else:
                     ends[0].update(first)
                     ends[1].update(second)
+    # Each local name may contribute on only one contig, and may not also
+    # be a crossing fragment. Repeated names or a hash collision fall back
+    # to the full query-name sort. Include ambiguous local hits in this check.
+    if crossing:
+        groups.append(_name_fingerprints(crossing))
+    if len(groups) > 1:
+        identifiers = np.concatenate(groups)
+        identifiers.sort()
+        if np.any(identifiers[1:] == identifiers[:-1]):
+            return None
     for first, second in crossing.values():
         genes = (first & second) or (first | second)
         if len(genes) == 1:

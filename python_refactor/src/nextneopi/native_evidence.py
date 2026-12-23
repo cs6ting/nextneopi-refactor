@@ -1,15 +1,19 @@
 """HLA, purity, RNA evidence and final candidate reporting."""
 
+import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, closing
 import json
+import math
 from multiprocessing import get_context
+import os
 from pathlib import Path
-from shutil import copyfile, copyfileobj
+from shutil import copyfile, copyfileobj, which
 from tempfile import TemporaryDirectory
 import time
 
+from . import mixcr_reference_run as licensed
 from .aggregate_candidates import copy_aggregate_view, write_aggregate_candidates, write_aggregate_splice
 from .ascat_copy_number import write_copy_numbers
 from .ascat_correction import correct_log_ratios
@@ -23,6 +27,7 @@ from .decision_steps import resolved_hla
 from .hla_alignment import HlaPanel
 from .hla_diploid import write_hla_diploid
 from .hla_hd_scoring import write_hla_hd_regions
+from .hla_order import configured_order
 from .hla_pairing import Library
 from .immune_clonotypes import write_immune_clonotypes
 from .immunogenicity_tables import write_model_input, write_scored_candidates
@@ -98,9 +103,13 @@ def optitype(rt: Runtime, reads: tuple[Path, ...], output: Path, *, rna: bool) -
     library_blocks = [] if len(reads) == 2 and panel.yara_boundaries and library is None else None
     if len(reads) == 2 and library_blocks is None:
         library = library or panel.estimate_paired_library(*reads)
+    coverage_reads = None
+    if rna and library_blocks is not None and rt.paths.get("optitype_features"):
+        from .hla_alignment import CoverageReads
+        coverage_reads = CoverageReads()
     if len(reads) == 2 and (library is not None or library_blocks is not None):
         hits = panel.read_paired_hits(*reads, library, workers=rt.options.get("hla_alignment_workers", min(rt.threads, 6)),
-                                      library_blocks=library_blocks)
+                                      library_blocks=library_blocks, coverage_reads=coverage_reads)
     else:
         hits = tuple(panel.read_hits(input_file, paired=len(reads) == 2) for input_file in reads)
     evidence = prepare_optitype_hits(panel.names, hits, alleles,
@@ -117,7 +126,8 @@ def optitype(rt: Runtime, reads: tuple[Path, ...], output: Path, *, rna: bool) -
         from .optitype_coverage import panel_coverage, plot_allele_coverage
 
         profiles = panel_coverage(panel, reads, hits, selected, metadata, features, rna=rna,
-                                  library=library, library_blocks=library_blocks)
+                                  library=library, library_blocks=library_blocks,
+                                  retained=coverage_reads.finish() if coverage_reads is not None else None)
         plot_allele_coverage(profiles, coverage)
 
 
@@ -213,7 +223,7 @@ def _sequenza_chromosome(rt: Runtime, normal: Path, tumor: Path, work: Path, dir
             bed.write_text(f"{chrom}\t{first}\t{last}\n")
             binned = directory / f"{chrom}.{first}.raw.seqz"
             bin_width = None
-        observations = mpileup_base_counts((normal, tumor), fasta, chrom=chrom, bed=bed)
+        observations = mpileup_base_counts((normal, tumor), fasta, chrom=chrom, bed=bed, seqz=True)
         with closing(observations):
             write_seqz_counts(observations, gc, chrom, binned, bin_width=bin_width)
         return binned
@@ -268,7 +278,7 @@ def sequenza(rt: Runtime, case: str, sex: str | None, tumor: Path, normal: Path,
             for bam in (normal, tumor):
                 with AlignmentFile(bam, "rb", require_index=True) as source:
                     mapped.update({row.contig: row.mapped for row in source.get_index_statistics()})
-            plans = plan_seqz_shards((normal, tumor), reference, contigs, rt.threads, weights=mapped)
+            plans = plan_seqz_shards((normal, tumor), reference, contigs, rt.threads, weights=mapped, balance=True)
             scheduled = [(chrom, tile) for chrom in contigs
                          for tile in (plans[chrom] if len(plans[chrom]) > 1 else (None,))]
             scheduled.sort(key=lambda task: mapped[task[0]] / len(plans[task[0]]), reverse=True)
@@ -333,6 +343,18 @@ def neofuse(rt: Runtime, case: str, reads: tuple[Path, ...], hla: Path, manta: P
            "-N", rt.options.get("neofuse_netmhcpan", "false"), "-C", hla, *sv, "-k", "true", cwd=work)
 
 
+def _run_external_star(rt, reads, work, prefix, sorting, *profile):
+    work.mkdir(parents=True, exist_ok=True)
+    decompressor = ("--readFilesCommand", "zcat") if all(path.suffix == ".gz" for path in reads) else ()
+    # Parameters.cpp deletes the default <prefix>_STARtmp tree before
+    # alignment. Give this invocation a fresh, nonexistent child instead.
+    with TemporaryDirectory(dir=work, prefix="star-external-") as scratch:
+        rt.run("neofuse", "STAR", "--runThreadN", rt.threads, "--genomeDir", rt.path("star"),
+               "--readFilesIn", *reads, *decompressor, "--outFileNamePrefix", prefix,
+               "--outTmpDir", Path(scratch).resolve() / "tmp", "--outSAMtype", "BAM", sorting,
+               *profile, cwd=work)
+
+
 def chimeric_rna_bam(rt: Runtime, reads: tuple[Path, ...], output: Path, work: Path) -> None:
     from .star_chimeric import ChimeraScoring
 
@@ -364,15 +386,12 @@ def chimeric_rna_bam(rt: Runtime, reads: tuple[Path, ...], output: Path, work: P
     elif engine == "star":
         # Use the chimeric STAR preset independently from the NeoFuse wrapper.
         prefix = str(work / "chimeric.")
-        decompressor = ("--readFilesCommand", "zcat") if all(path.suffix == ".gz" for path in reads) else ()
-        rt.run("neofuse", "STAR", "--runThreadN", rt.threads, "--genomeDir", rt.path("star"),
-               "--readFilesIn", *reads, *decompressor, "--outFileNamePrefix", prefix,
-               "--outSAMtype", "BAM", "Unsorted", "--outSAMunmapped", "Within",
+        _run_external_star(rt, reads, work, prefix, "Unsorted", "--outSAMunmapped", "Within",
                "--outFilterMultimapNmax", 1, "--outFilterMismatchNmax", 3, "--chimSegmentMin", segment,
                "--chimOutType", "WithinBAM", "SoftClip", "--chimJunctionOverhangMin", scoring.overhang,
                "--chimScoreMin", scoring.minimum_score, "--chimScoreDropMax", scoring.maximum_drop,
                "--chimScoreJunctionNonGTAG", scoring.noncanonical_penalty, "--chimScoreSeparation", scoring.separation,
-               "--alignSJstitchMismatchNmax", 5, -1, 5, 5, "--chimSegmentReadGapMax", gap, cwd=work)
+               "--alignSJstitchMismatchNmax", 5, -1, 5, 5, "--chimSegmentReadGapMax", gap)
         generated = Path(prefix + "Aligned.out.bam")
         generated.replace(output)
     else:
@@ -391,15 +410,15 @@ def expression_rna_bam(rt: Runtime, reads: tuple[Path, ...], output: Path, work:
     elif engine == "python":
         from .star_execution import write_expression_bam
 
+        # NeoFuse sorts STAR's unsorted expression records with samtools.
+        # RegTools can retain the first strand encountered at a tied junction.
         write_expression_bam(rt.path("star"), reads, output, work, threads=rt.threads,
                              workers=int(rt.options.get("star_alignment_workers", rt.threads)),
-                             batch_size=int(rt.options.get("star_alignment_batch_size", 4096)))
+                             batch_size=int(rt.options.get("star_alignment_batch_size", 4096)),
+                             samtools_order=True)
     elif engine == "star":
         prefix = str(work / "expression.")
-        decompressor = ("--readFilesCommand", "zcat") if all(path.suffix == ".gz" for path in reads) else ()
-        rt.run("neofuse", "STAR", "--runThreadN", rt.threads, "--genomeDir", rt.path("star"),
-               "--readFilesIn", *reads, *decompressor, "--outFileNamePrefix", prefix,
-               "--outSAMtype", "BAM", "SortedByCoordinate", cwd=work)
+        _run_external_star(rt, reads, work, prefix, "SortedByCoordinate")
         Path(prefix + "Aligned.sortedByCoord.out.bam").replace(output)
     else:
         raise ValueError(f"Unknown STAR alignment engine: {engine}")
@@ -424,6 +443,24 @@ def splice_junctions(rt: Runtime, bam: Path, vcf: Path, output: Path, work: Path
         bam = annotated
     output.parent.mkdir(parents=True, exist_ok=True)
     write_cis_splice(bam, vcf, rt.path("fasta"), rt.path("gtf"), output, strandedness, threads=rt.threads)
+
+
+def _iedb_environment(flags, cwd: Path) -> dict[str, str]:
+    # Match the final CLI override, including the --option=value form.
+    # These paths can be container-only. Do not resolve host symlinks here.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--iedb-install-directory")
+    args, _ = parser.parse_known_args(list(map(str, flags)))
+    if not args.iedb_install_directory:
+        raise ValueError("Expected a nonempty IEDB install directory")
+    root = cwd.absolute() / args.iedb_install_directory
+    if os.pathsep in str(root):
+        raise ValueError("IEDB root cannot contain the Python search path separator")
+    # Runtime.run prepends this checkout and forwards PYTHONPATH to Apptainer.
+    # Keep safe-path mode for both IEDB scripts and their Python descendants.
+    inherited = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+    paths = [str(root / "mhc_II"), str(root / "mhc_i/src"), *(p for p in inherited if os.path.isabs(p))]
+    return {"PYTHONPATH": os.pathsep.join(dict.fromkeys(paths))}
 
 
 def predict(rt: Runtime, case: str, vcf: Path, hla: Path, purity_file: Path, output: Path, *,
@@ -460,10 +497,15 @@ def predict(rt: Runtime, case: str, vcf: Path, hla: Path, purity_file: Path, out
             mode.extend(("--bigmhc-reference-fasta", reference_fasta))
     if netmhcstabpan_assets := rt.paths.get("netmhcstabpan_assets"):
         mode.extend(("--netmhcstabpan-assets", netmhcstabpan_assets))
+    if junctions is None:
+        order = configured_order(rt.options, case, "pvacseq")
+        if order is not None:
+            mode.extend(("--hla-merge-order", json.dumps(order, separators=(",", ":"))))
+    flags = [*options, *extra]
     rt.python("pvac", "prediction_workflow", "--case", case, "--vcf", vcf, "--hla-file", hla,
               "--algorithms", rt.options.get("algorithms", ALGORITHMS), "--output", output, "--refresh-inputs",
               "--workers", rt.options.get("prediction_workers", 1), *mode,
-              "--", *options, *extra, cwd=output)
+              "--", *flags, cwd=output, environment=_iedb_environment(flags, output))
     receipt = output / (SPLICE_SUMMARY if junctions else SUMMARY)
     result = json.loads(receipt.read_text())
     if result["state"] != "SUCCEEDED":
@@ -490,7 +532,8 @@ def aggregate_report(rt: Runtime, caller: str, estimate: dict, table: Path, targ
         return None
     metrics = target.with_suffix(".metrics.json")
     write_aggregate_candidates(table, target, tumor_purity=float(estimate["value"]), metrics_output=metrics,
-                               allele_cutoffs=rt.paths.get("pvac_allele_cutoffs"))
+                               allele_cutoffs=rt.paths.get("pvac_allele_cutoffs"),
+                               ties_output=target.with_suffix(".hla-ties.json"))
     if assets := rt.paths.get("pvacview_assets"):
         copy_aggregate_view(assets, target.parent)
     return metrics
@@ -518,6 +561,7 @@ def protein_matches(rt: Runtime, case: str, standard: Path, splice: Path | None,
                 result[str(table) + ":aggregated"] = str(target)
                 if metrics is not None:
                     result[str(table) + ":aggregate_metrics"] = str(metrics)
+                    result[str(table) + ":hla_ties"] = str(target.with_suffix(".hla-ties.json"))
             if caller == "pVACseq" and write_ccf:
                 target = destination / mhc / (table.stem + "_ccf.tsv")
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -558,7 +602,8 @@ def immune_score(rt: Runtime, case: str, candidates: Path, receipt: Path, work: 
     write_status(receipt, {"files": [str(result)]})
 
 
-def mixcr_reference(rt: Runtime) -> Path | None:
+def mixcr_reference(rt: Runtime, role: str | None = None) -> Path | None:
+    """Bind the library used by this invocation of align, before launching workers."""
     if reference := rt.paths.get("mixcr_germline_segments"):
         return reference
     if (installation := rt.paths.get("mixcr")) is None:
@@ -571,7 +616,119 @@ def mixcr_reference(rt: Runtime) -> Path | None:
     archives = tuple(dict.fromkeys(path.resolve() for root in roots for path in root.glob("mixcr*.jar")))
     if len(archives) == 1:
         return archives[0]
+    # Main.kt also registers <mixcr.path>/libraries. Each align command
+    # resolves its own libraryName, regardless of the other samples.
+    if not archives:
+        from .immune_clonotypes import load_clonotype_preset
+
+        libraries = directory / "libraries"
+        if not libraries.is_dir():
+            return None
+        requested = set()
+        for assay, default in (("rna", "rna-seq"), ("dna", "exome-seq")):
+            if role is not None and (assay == "rna") != (role == "tumor_RNA"):
+                continue
+            spec = rt.paths.get(f"mixcr_{assay}_preset_spec")
+            preset = rt.options.get(f"mixcr_{assay}_preset") or default
+            requested.add(load_clonotype_preset(preset, spec).library_name)
+        if len(requested) != 1:
+            return None
+        name, = requested
+        alias = libraries / f"{name}.alias"
+        if alias.is_file():
+            name = alias.read_text(encoding="utf-8-sig").strip()
+        name = name.removesuffix(".gz") if name.endswith(".json.gz") else name
+        name = name.removesuffix(".json")
+        if not name or name in {".", ".."} or "/" in name or "\\" in name:
+            raise ValueError("Invalid RepSeq.io library alias")
+        files = [libraries / f"{name}{suffix}" for suffix in (".json", ".json.gz")]
+        candidates = [path for path in files if path.is_file()]
+        if len(candidates) == 1:
+            return candidates[0].resolve()
     return None
+
+
+def _licensed_limits(rt: Runtime):
+    threads = rt.options.get("mixcr_read_workers", rt.threads)
+    heap = rt.options.get("mixcr_heap_gb", 28)
+    timeout = rt.options.get("mixcr_timeout_seconds")
+    if any(type(n) is not int or n < 1 for n in (threads, heap)):
+        raise ValueError("mixcr_read_workers and mixcr_heap_gb must be positive integers")
+    if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("mixcr_timeout_seconds must be positive or omitted")
+    return dict(threads=threads, heap_gb=heap, timeout=timeout)
+
+
+def licensed_mixcr_resources(rt: Runtime, role: str, validate: bool) -> tuple[Path, Path, Path]:
+    """Bind the actual 4.7 distribution launcher and JAR to the workflow identity."""
+    kind = "rna" if role == "tumor_RNA" else "dna"
+    preset = "rna-seq" if kind == "rna" else "exome-seq"
+    if (rt.options.get(f"mixcr_{kind}_preset", preset) != preset
+            or f"mixcr_{kind}_preset_spec" in rt.paths):
+        raise ValueError(f"licensed_reference requires the standard {preset} preset")
+    _licensed_limits(rt)
+    launcher = rt.paths.get("mixcr_executable", rt.paths.get("mixcr"))
+    if not launcher or launcher.is_dir() or launcher.suffix == ".jar":
+        raise ValueError("Set paths.mixcr_executable to the licensed MiXCR 4.7.0 launcher")
+    # A conda bin/mixcr link points into share/, while its Java lives next to the link.
+    java = rt.paths.get("mixcr_java")
+    if java is None:
+        java = launcher.with_name("java")
+        if not java.is_file() and (system_java := which("java")):
+            java = Path(system_java)
+    launcher = launcher.resolve()
+    jar = next((p for p in (launcher.parent.parent / "jar/mixcr.jar", launcher.with_name("mixcr.jar"))
+                if p.is_file()), launcher.with_name("mixcr.jar")).resolve()
+    if validate:
+        if not launcher.is_file() or not os.access(launcher, os.X_OK) or not jar.is_file():
+            raise ValueError("Expected an executable MiXCR launcher with adjacent mixcr.jar")
+        if java.name != "java" or not java.is_file() or not os.access(java, os.X_OK):
+            raise ValueError("Set paths.mixcr_java to a compatible java executable")
+        licensed.license_path()
+    return launcher, jar, java.absolute()
+
+
+def licensed_mixcr_outputs(receipt: Path, case: str, role: str) -> tuple[Path, ...]:
+    """Never accept a native checkpoint or a partial set of licensed products."""
+    result = json.loads(receipt.read_text())
+    stem = f"{case}_{role}_mixcr"
+    tables = sorted(receipt.parent.glob(f"{stem}.clones*.tsv"))
+    reports = [receipt.parent / f"{stem}.{stage}.report.json" for stage in licensed.REPORT_STAGES]
+    if (result.get("engine") != "licensed_reference" or result.get("role") != role or not tables
+            or result["files"] != list(map(str, tables)) or result["reports"] != list(map(str, reports))
+            or any(p.is_symlink() for p in (*tables, *reports))):
+        raise ValueError("Inconsistent licensed MiXCR checkpoint")
+    return (*tables, *reports)
+
+
+def licensed_mixcr(rt: Runtime, role: str, reads: tuple[Path, ...], case: str,
+                   receipt: Path, launcher: Path, jar: Path, java: Path) -> None:
+    limits = _licensed_limits(rt)
+    stem = f"{case}_{role}_mixcr"
+    dest = receipt.parent
+    dest.mkdir(parents=True, exist_ok=True)
+    previous = set(dest.glob(f"{stem}.clones*.tsv"))
+    allowed = {dest / f"{stem}.clones_{chain}.tsv" for chain in licensed.CHAINS}
+    allowed.add(dest / f"{stem}.clones.tsv")
+    if not previous <= allowed:
+        raise FileExistsError("Unexpected MiXCR export in output directory")
+    reports = [dest / f"{stem}.{stage}.report.json" for stage in licensed.REPORT_STAGES]
+    if not rt.options.get("mixcr_force_overwrite", True) and (previous or any(p.exists() for p in reports)):
+        raise FileExistsError("MiXCR outputs already exist")
+    # Each attempt starts empty. Only promote a complete export, publishing the receipt last.
+    with TemporaryDirectory(prefix=f".{role}-licensed-", dir=dest) as temporary:
+        scratch = Path(temporary) / "run"
+        run = licensed.run_reference(launcher, role, reads, case, scratch, java=java, **limits)
+        details = licensed.validate_export(scratch, stem, reads, run)
+        tables = [dest / name for name in run["tables"]]
+        for path in (*tables, *reports):
+            (scratch / path.name).replace(path)
+        for stale in previous.difference(tables):
+            stale.unlink()
+        write_status(receipt, dict(**run, **details, files=list(map(str, tables)), reports=list(map(str, reports)),
+                                   species="hsa", material="rna" if role == "tumor_RNA" else "dna",
+                                   launcher=str(launcher), java=str(java), reference_file=str(jar), heap_gb=limits["heap_gb"],
+                                   timeout_seconds=limits["timeout"]))
 
 
 def mixcr(rt: Runtime, role: str, reads: tuple[Path, ...], case: str, receipt: Path, reference: Path) -> None:
@@ -581,25 +738,42 @@ def mixcr(rt: Runtime, role: str, reads: tuple[Path, ...], case: str, receipt: P
     max_bad_fraction = rt.options.get("mixcr_max_bad_fraction")
     preset_name = rt.options.get("mixcr_rna_preset" if rna else "mixcr_dna_preset")
     preset_spec = rt.paths.get("mixcr_rna_preset_spec" if rna else "mixcr_dna_preset_spec")
-    # Keep custom presets on their current path. The standard exome rule set
-    # has been checked against paired, partial and extended DNA evidence.
-    default_anchor_screen = not rna and preset_name in (None, "exome-seq") and preset_spec is None
+    # Resolve an expanded exome preset before deciding if it uses the same
+    # native candidate screen as the built-in release settings.
+    default_anchor_screen = False if rna else None
     anchor_screen = rt.options.get("mixcr_anchor_screen", default_anchor_screen)
-    if not isinstance(anchor_screen, bool):
+    if "mixcr_anchor_screen" in rt.options and not isinstance(anchor_screen, bool):
         raise ValueError("Set options.mixcr_anchor_screen to true or false")
     seeded_dna_validation = rt.options.get("mixcr_seeded_dna_validation", False)
     if not isinstance(seeded_dna_validation, bool):
         raise ValueError("Set options.mixcr_seeded_dna_validation to true or false")
+    assembly_counts = {}
+    analysis_report = {}
+    # execute_artifacts removes the receipt on invalidation, but leaves
+    # discovered clone tables for the owning task to rebuild.
+    force_overwrite = rt.options.get("mixcr_force_overwrite", True)
+    if not isinstance(force_overwrite, bool):
+        raise ValueError("Set options.mixcr_force_overwrite to true or false")
+    read_workers = rt.options.get("mixcr_read_workers", rt.threads)
+    cuda = rt.options.get("mixcr_cuda", False)
+    cuda_report = {}
+    if isinstance(read_workers, str):
+        read_workers = int(read_workers)
     reports = write_immune_clonotypes(
         reads, reference, receipt.parent, stem, rna=rna,
         preset_name=preset_name, preset_spec=preset_spec,
         quality_threshold=int(quality_threshold) if quality_threshold is not None else None,
         max_bad_fraction=float(max_bad_fraction) if max_bad_fraction is not None else None,
         merge_cluster_counts=rt.options.get("mixcr_add_cluster_reads"),
-        read_workers=int(rt.options.get("mixcr_read_workers", rt.threads)),
-        anchor_screen=anchor_screen, seeded_dna_validation=seeded_dna_validation,
+        read_workers=read_workers, cuda=cuda, cuda_report=cuda_report,
+        anchor_screen=anchor_screen, seeded_dna_validation=seeded_dna_validation, assembly_counts=assembly_counts,
+        analysis_report=analysis_report, force_overwrite=force_overwrite,
     )
-    write_status(receipt, {"files": [str(path) for path in reports]})
+    write_status(receipt, {"files": [str(path) for path in reports], "reference_file": str(reference.resolve()),
+                           "preset_file": str(preset_spec.resolve()) if preset_spec else None,
+                           "native_assembly_counts": assembly_counts,
+                           **({"mixcr_cuda": cuda_report} if cuda else {}),
+                           "native_analysis": analysis_report})
 
 
 def cnvkit(rt: Runtime, tumor: Path, normal: Path, purity: Path, sex: str, wes: bool, output: Path) -> None:

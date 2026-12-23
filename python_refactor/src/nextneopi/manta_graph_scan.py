@@ -192,6 +192,67 @@ def _add_region(graph, reference, sources, statistics, lengths, region, minimum_
     advance(stop + _BORDER)
 
 
+class _GroupedFetch:
+    """Stream adjacent, disjoint BED ranges with one BAM seek per group."""
+
+    def __init__(self, source, contig, start, stop):
+        self.source = source
+        self.stream = source.fetch(contig, start, stop)
+        self.pending = None
+        self.crossing = []
+
+    def fetch(self, contig, start, stop):
+        if self.stream is None:
+            yield from self.source.fetch(contig, start, stop)
+            return
+        # Include boundary-spanning records again, in original BAM order.
+        retained = []
+        for read, end in self.crossing:
+            if end > start:
+                yield read
+                if end > stop:
+                    retained.append((read, end))
+        read = self.pending
+        if read is None:
+            read = next(self.stream, None)
+        while read is not None and read.reference_start < stop:
+            # htslib assigns a one-base span to a zero-span alignment.
+            end = read.reference_end or read.reference_start + 1
+            if end > start:
+                yield read
+                if end > stop and len(retained) <= 8192:
+                    retained.append((read, end))
+            read = next(self.stream, None)
+        self.pending = read
+        if len(retained) > 8192:
+            # Bound the number of BAM buffers held at extreme depth.
+            self.stream = None
+            retained.clear()
+        self.crossing = retained
+
+
+def _region_inputs(sources, regions):
+    if not isinstance(regions, tuple) or not all(isinstance(src, pysam.AlignmentFile) and src.is_bam
+                                                 for src in sources):
+        for region in regions:
+            yield sources, region
+        return
+    i = 0
+    while i < len(regions):
+        contig, start, stop = regions[i]
+        j = i + 1
+        while j < len(regions):
+            chrom, left, right = regions[j]
+            if chrom != contig or not stop <= left <= stop + 4096 or right - start > 65536 or left >= right:
+                break
+            stop = right
+            j += 1
+        group = sources if j == i + 1 else tuple(_GroupedFetch(src, contig, start, stop) for src in sources)
+        for k in range(i, j):
+            yield group, regions[k]
+        i = j
+
+
 def estimate_graph_shard(reference: pysam.FastaFile, sources: Sequence[pysam.AlignmentFile],
                          statistics: Sequence[FragmentRanges | None], regions: Iterable[tuple[str, int, int]], *,
                          minimum_mapq: int = 15, minimum_size: int = 8,
@@ -203,9 +264,9 @@ def estimate_graph_shard(reference: pysam.FastaFile, sources: Sequence[pysam.Ali
     lengths = dict(zip(sources[0].references, sources[0].lengths, strict=True))
     graph = LocusGraph(lengths, minimum_weight=minimum_weight)
     metrics = (None,) * len(sources) if counts is None else counts
-    for region in regions:
+    for inputs, region in _region_inputs(sources, regions):
         cutoff = None if chromosome_depth is None else GRAPH_DEPTH_FACTOR * chromosome_depth.get(region[0], 0.)
-        _add_region(graph, reference, sources, statistics, lengths, region, minimum_mapq, minimum_size, metrics, cutoff)
+        _add_region(graph, reference, inputs, statistics, lengths, region, minimum_mapq, minimum_size, metrics, cutoff)
     return graph
 
 

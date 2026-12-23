@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from threading import active_count
 from zlib import error as CompressionError
 
-from .transcript_consequences import TranscriptModel
+from .fusion_gtf import FusionTranscript
 
 
 def _reference_stamp(path):
@@ -19,9 +19,9 @@ def _reference_stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _cache_key(path, stamp):
-    digest = sha256(json.dumps((str(path), stamp)).encode())
-    for name in ("fusion_annotation_cache.py", "fusion_breakpoints.py", "transcript_consequences.py", "cis_splice.py"):
+def _cache_key(path, stamp, context=None):
+    digest = sha256(json.dumps((str(path), stamp, context)).encode())
+    for name in ("fusion_annotation_cache.py", "fusion_gtf.py", "fusion_breakpoints.py", "transcript_consequences.py", "cis_splice.py"):
         digest.update(Path(__file__).with_name(name).read_bytes())
     return digest.hexdigest()
 
@@ -34,7 +34,7 @@ def _transcript_record(model):
 
 def _transcript_model(record):
     chrom, strand, name, meta, tags, exons, cds, stops, mature_mirna, symbol_source, hgnc = record
-    return TranscriptModel(chrom, strand, name, meta, set(tags), list(map(tuple, exons)), list(map(tuple, cds)),
+    return FusionTranscript(chrom, strand, name, meta, set(tags), list(map(tuple, exons)), list(map(tuple, cds)),
                            list(map(tuple, stops)), tuple(map(tuple, mature_mirna)), symbol_source, hgnc)
 
 
@@ -90,12 +90,15 @@ def _defer_index_collection():
             gc.enable()
 
 
-def cached_gene_annotation(gtf, directory, build):
+def cached_gene_annotation(gtf, directory, build, *, context=None):
     if directory is None:
-        return build(gtf)
+        # The default uncached path builds the same acyclic annotation as
+        # a cache miss. Do not rescan millions of live records during input.
+        with _defer_index_collection():
+            return build(gtf)
     gtf = Path(gtf).absolute()
     stamp = _reference_stamp(gtf)
-    key = _cache_key(gtf, stamp)
+    key = _cache_key(gtf, stamp, context)
     entry = Path(directory) / f"fusion-index-{key}.jsonl.gz"
     try:
         with _defer_index_collection():

@@ -48,12 +48,19 @@ def rna_count_sites(source: Path, sample: str) -> dict[str, dict[str, set[int]]]
     return sites
 
 
-def _normalize_csq(info):
+def _float_tokens(value):
+    return ",".join(token if token == "." else str(float(token)) for token in value.split(","))
+
+
+def _normalize_csq(info, float_info=()):
     # VAtools' VCF writer percent-escapes reserved characters in each
     # consequence independently. Preserve the commas between consequences.
     entries = info.split(";")
     for i, entry in enumerate(entries):
-        if entry.startswith("CSQ="):
+        key, separator, tokens = entry.partition("=")
+        if separator and key in float_info:
+            entries[i] = key + "=" + _float_tokens(tokens)
+        elif entry.startswith("CSQ="):
             values = entry[4:].split(",")
             for j, value in enumerate(values):
                 for char, escape in _VCF_ESCAPES.items():
@@ -127,7 +134,8 @@ def _evidence(fields, counts, kind):
     for position, base, allele in keys:
         evidence = counts.get((contig, position, base))
         alternative.append(evidence.alleles.get(allele, _ZERO) if evidence and evidence.alleles is not None else _ZERO)
-    output["RAF"] = ",".join(f"{counts[0] / first.depth:.5f}" if first.depth else "0" for counts in alternative)
+    output["RAF"] = ",".join(str(round(counts[0] / first.depth, 5)) if first.depth and counts[0] else "0"
+                            for counts in alternative)
     output["RAD"] = ",".join(str(counts[0]) for counts in (reference, *alternative))
     if (contig, *keys[0][:2]) in counts:
         output["RADF"] = ",".join(str(counts[1]) for counts in (reference, *alternative))
@@ -145,7 +153,10 @@ def annotate_rna_readcounts(source: Path, readcounts: Path, sample: str, kind: s
         staged = Path(temporary) / output.name
         with open_vcf(source, "rt", encoding="utf-8") as stream, staged.open("w", encoding="utf-8") as target:
             sample_index = None
+            float_info = set()
             for line in stream:
+                if line.startswith("##INFO=<ID=") and ",Type=Float," in line:
+                    float_info.add(line.split(",", 1)[0].removeprefix("##INFO=<ID="))
                 if line.startswith("##FORMAT=<ID=") and line.split(",", 1)[0].removeprefix("##FORMAT=<ID=") in _FORMATS:
                     continue
                 if line.startswith("#CHROM\t"):
@@ -159,10 +170,19 @@ def annotate_rna_readcounts(source: Path, readcounts: Path, sample: str, kind: s
                     if sample_index is None:
                         raise ValueError(f"{source}: missing VCF sample header")
                     fields = line.rstrip("\r\n").split("\t")
-                    fields[7] = _normalize_csq(fields[7])
+                    fields[7] = _normalize_csq(fields[7], float_info)
+                    # VAtools parses its previous pass as typed VCF fields. The
+                    # newly computed frequency is written directly on this pass.
+                    previous = fields[8].split(":")
+                    if "RAF" in previous:
+                        offset = previous.index("RAF")
+                        for index in range(9, len(fields)):
+                            tokens = fields[index].split(":")
+                            if len(tokens) > offset:
+                                tokens[offset] = _float_tokens(tokens[offset])
+                                fields[index] = ":".join(tokens)
                     annotations = _evidence(fields, counts, kind)
                     if annotations:
-                        previous = fields[8].split(":")
                         updated = list(dict.fromkeys([*previous, *annotations]))
                         fields[8] = ":".join(updated)
                         for index in range(9, len(fields)):

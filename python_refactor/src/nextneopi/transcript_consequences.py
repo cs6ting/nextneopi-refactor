@@ -175,9 +175,27 @@ class TranscriptIndex:
                 yield model
 
 
-def transcript_models(gtf: Path) -> dict[str, TranscriptModel]:
+def _table_intervals(source):
+    """Conservative bounds for sequence alleles including insertions at either edge."""
+    spans = defaultdict(list)
+    with _read_vcf(source) as stream:
+        for line in stream:
+            if line.startswith("#") or not line.strip():
+                continue
+            chrom, position, _, ref, alts, *_ = line.split("\t", 5)
+            if not re.fullmatch("[ACGTNacgtn]+", ref) or not re.fullmatch("[ACGTNacgtn,.*]+", alts):
+                return None
+            start = int(position) - 1
+            spans[_core_chrom(chrom)].append((start - 5001, start + len(ref) + 5001))
+    return {chrom: ([a for a, _ in rows], list(accumulate((b for _, b in rows), max)))
+            for chrom, items in spans.items() for rows in [sorted(items)]}
+
+
+def transcript_models(gtf: Path, *, intervals=None) -> dict[str, TranscriptModel]:
     transcripts = {}
     previous_prefix, previous_model = "", None
+    skipped = set()
+    skip_bounds = None
     opener = gzip_open if gtf.suffix in {".gz", ".bgz"} else open
     with opener(gtf, "rt", encoding="utf-8") as stream:
         for line in stream:
@@ -186,6 +204,32 @@ def transcript_models(gtf: Path) -> dict[str, TranscriptModel]:
             chrom, _, feature, first, last, _, strand, phase, raw = line.split("\t", 8)
             if feature not in {"transcript", "exon", "CDS", "stop_codon"} or strand not in {"+", "-"}:
                 continue
+            if intervals is not None:
+                # Read every feature. Only skip construction of models that a
+                # canonical transcript span proves cannot reach any VCF edit.
+                # Non-contiguous or inconsistent annotations use the full parser.
+                if feature == "transcript":
+                    skip_bounds = None
+                    prefix = _GTF_GENE_TRANSCRIPT_PREFIX.match(raw)
+                    if prefix is None or prefix[1] in skipped or prefix[1] in transcripts:
+                        return transcript_models(gtf)
+                    left, right = int(first) - 1, int(last)
+                    starts, ends = intervals.get(_core_chrom(chrom), ((), ()))
+                    index = bisect_right(starts, right)
+                    if not index or ends[index - 1] < left:
+                        skipped.add(prefix[1])
+                        skip_bounds = (chrom, strand, left, right, prefix[0])
+                        continue
+                elif skip_bounds:
+                    contig, direction, left, right, prefix = skip_bounds
+                    if (chrom != contig or strand != direction or not raw.startswith(prefix)
+                            or not left <= int(first) - 1 < int(last) <= right):
+                        return transcript_models(gtf)
+                    if feature == "CDS" and phase != ".":
+                        int(phase)
+                    continue
+                elif previous_model is None or not raw.startswith(previous_prefix):
+                    return transcript_models(gtf)
             # Adjacent features often have an identical, canonical gene/transcript prefix.
             attributes = None
             if previous_model is not None and raw.startswith(previous_prefix):
@@ -1204,7 +1248,8 @@ def _annotate_part(source, reference, output, models, cache, pick):
                 matches = [(annotation, model, edit)]
             info = [entry for entry in row[7].split(";") if entry != "." and not entry.startswith("CSQ=")]
             if matches:
-                encoded = ["|".join(quote(annotation.get(field, ""), safe=":&/._-*")
+                # VEP emits intronic offsets and substitutions literally in HGVSc.
+                encoded = ["|".join(quote(annotation.get(field, ""), safe=":&/._-*+>?" if field == "HGVSc" else ":&/._-*?")
                                     for field in fields) for annotation, _, _ in matches]
                 info.append("CSQ=" + ",".join(encoded))
             row[7] = ";".join(info) or "."
@@ -1286,14 +1331,33 @@ def annotate_small_variants(source: Path, gtf: Path | None, reference: Path, out
     """
     if gtf is None and release_metadata is None:
         raise ValueError("VEP annotation requires a GTF or original cache transcript models")
-    models = transcript_models(gtf) if gtf is not None else {}
+    scoped = (gtf is not None and pick_cache is not None and not pick and protein_fasta is None
+              and source.stat().st_size < (1 << 20))
+    intervals = _table_intervals(source) if scoped else None
+    models = transcript_models(gtf, intervals=intervals) if gtf is not None else {}
     if pick_cache is not None and release_metadata is not None:
         raise ValueError("Use one source of VEP transcript metadata")
     cache = release_metadata if release_metadata is not None else {}
     if pick_cache is not None:
         with pick_cache.open(encoding="utf-8", newline="") as stream:
-            cache = {row["transcript"]: row for row in DictReader(stream, delimiter="\t")}
-        if not cache:
+            reader = DictReader(stream, delimiter="\t")
+            if intervals is None:
+                cache = {row["transcript"]: row for row in reader}
+            else:
+                columns = reader.fieldnames or []
+                index = columns.index("transcript")
+                seen = False
+                for fields in reader.reader:
+                    if not fields:
+                        continue
+                    seen = True
+                    if len(fields) != len(columns):
+                        raise ValueError(f"Invalid cache row in {pick_cache}")
+                    if fields[index] in models:
+                        cache[fields[index]] = dict(zip(columns, fields))
+                if not seen:
+                    raise ValueError(f"No transcripts in cache export {pick_cache}")
+        if not cache and intervals is None:
             raise ValueError(f"No transcripts in cache export {pick_cache}")
     if pick_cache is not None or release_metadata is not None:
         models = {name: model for name, model in models.items() if name in cache}

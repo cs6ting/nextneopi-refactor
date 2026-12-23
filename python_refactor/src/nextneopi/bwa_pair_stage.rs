@@ -311,3 +311,101 @@ pub unsafe extern "C" fn pair_decision(
     });
     1
 }
+
+
+// For the standard opposite-strand model, prove that each eligible
+// anchor already has a mate in its rescue window. The first uncovered
+// window must go through the Python implementation, even for a failed
+// rescue: that path may run a region reduction on its own.
+fn covered(anchors: &[u8], mates: &[u8], length: i64, model: InsertModel) -> bool {
+    let floor = Region::unpack(anchors).score - 17;
+    for row in anchors.chunks_exact(REGION_BYTES).take(50) {
+        let anchor = Region::unpack(row);
+        if anchor.score < floor {
+            break;
+        }
+        let target = 2 * length - 1 - anchor.r0;
+        let low = target - model.upper;
+        let high = target - model.lower.max(1);
+        if !mates.chunks_exact(REGION_BYTES).any(|mate| {
+            let r = Region::unpack(mate).r0;
+            (r >= length) != (anchor.r0 >= length) && low <= r && r <= high
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn primary_only(
+    left: &[u8], right: &[u8], length: i64, number: u64,
+    models: &[InsertModel; 4], scratch: &mut Scratch, result: &mut [i32],
+) {
+    if left.is_empty() || right.is_empty()
+        || left.len() + right.len() == 2 * REGION_BYTES
+        || left.len().max(right.len()) > 32 * REGION_BYTES
+        || left.chunks_exact(REGION_BYTES).chain(right.chunks_exact(REGION_BYTES))
+            .any(|row| row[REGION_BYTES - 1] != 0)
+        || !covered(left, right, length, models[1]) || !covered(right, left, length, models[1])
+    {
+        return;
+    }
+    let mut header = [0; HEADER_VALUES];
+    decide(left, right, length, number, models, &mut header, scratch);
+    if header[5] == 0 {
+        return;
+    }
+    for (read, end) in scratch.ends.iter().enumerate() {
+        let top = &end[0];
+        // A non-leading pick changes secondary links. An XA entry requires
+        // its own traceback. Leave both to the existing record writer.
+        if top.input as i64 != header[read] || end[1..].iter().any(|r|
+            r.parent == Some(0) &&
+            f64::from(r.region.score) >= f64::from(0.8_f32) * f64::from(top.region.score))
+        {
+            return;
+        }
+        result[5 + read] = top.suboptimal;
+    }
+    for i in 0..5 {
+        result[i] = header[i] as i32;
+    }
+}
+
+/// Encoded ends in alternating R1/R2 order. Each result has seven i32
+/// slots (two indexes, two MAPQs, proper, two XS scores). -1 in the
+/// first slot selects the original path for this pair.
+#[no_mangle]
+pub unsafe extern "C" fn primary_pairs(
+    data: *const u8, size: usize, sizes: *const u32, count: usize,
+    length: i64, start: u64, models: *const [InsertModel; 4], output: *mut i32,
+) -> i32 {
+    if count == 0 || count > 4096 || data.is_null() || sizes.is_null()
+        || output.is_null() || models.is_null() || length <= 0 {
+        return 0;
+    }
+    let models = &*models;
+    if models[1].usable == 0 || [0, 2, 3].iter().any(|&i| models[i].usable != 0) {
+        return 0;
+    }
+    let sizes = slice::from_raw_parts(sizes, 2 * count);
+    if sizes.iter().any(|&v| v as usize % REGION_BYTES != 0)
+        || sizes.iter().map(|&v| v as usize).sum::<usize>() != size {
+        return 0;
+    }
+    let data = slice::from_raw_parts(data, size);
+    let result = slice::from_raw_parts_mut(output, 7 * count);
+    SCRATCH.with(|scratch| {
+        let mut work = scratch.borrow_mut();
+        let mut offset = 0;
+        for (i, output) in result.chunks_exact_mut(7).enumerate() {
+            output[0] = -1;
+            let mid = offset + sizes[2 * i] as usize;
+            let end = mid + sizes[2 * i + 1] as usize;
+            primary_only(&data[offset..mid], &data[mid..end], length, start + i as u64,
+                         models, &mut work, output);
+            offset = end;
+        }
+    });
+    1
+}

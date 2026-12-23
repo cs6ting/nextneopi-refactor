@@ -24,6 +24,11 @@ impl Interval {
 }
 
 const LOCATE_WIDTH: usize = 8;
+// In the final seed pass only the interval after >19 bases can be
+// emitted. Short prefixes are shared by many reads in the same batch.
+const PREFIX_LEN: usize = 5;
+const PREFIX_COUNT: usize = 1 << (2 * PREFIX_LEN);
+type Prefix = (usize, usize, usize);
 
 struct PackedIndex<'a> {
     words: &'a [u64],
@@ -155,7 +160,14 @@ impl PackedIndex<'_> {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
         if row != self.primary {
             let block = self.physical(row) / 128;
-            unsafe { _mm_prefetch(self.words.as_ptr().add(block * 8).cast(), _MM_HINT_T0) };
+            // A 40-byte file header puts the checkpoint and the packed
+            // BWT symbols in two different cache lines on this platform.
+            if let Some(chunk) = self.words.get(block * 8..block * 8 + 5) {
+                unsafe {
+                    _mm_prefetch(chunk.as_ptr().cast(), _MM_HINT_T0);
+                    _mm_prefetch(chunk.as_ptr().add(4).cast(), _MM_HINT_T0);
+                }
+            }
         }
     }
 
@@ -165,12 +177,16 @@ impl PackedIndex<'_> {
 
     // Independent suffix rows make progress while the next BWT block for
     // another row is being loaded. Completed lanes keep their original order.
-    fn sampled_positions(&self, points: &[(usize, usize, usize)], positions: &mut [usize; LOCATE_WIDTH]) {
+    fn sampled_positions(&self, points: &[(usize, usize, usize)], positions: &mut [usize; LOCATE_WIDTH],
+                         resolved: u32) {
         let mut rows = [0usize; LOCATE_WIDTH];
         let mut walked = [0usize; LOCATE_WIDTH];
         let mut pending = 0u32;
         for (lane, &(_, _, row)) in points.iter().enumerate() {
             rows[lane] = row;
+            if resolved & (1 << lane) != 0 {
+                continue;
+            }
             if row & (self.stride - 1) != 0 {
                 pending |= 1 << lane;
                 self.prefetch_row(row);
@@ -192,6 +208,9 @@ impl PackedIndex<'_> {
             }
         }
         for lane in 0..points.len() {
+            if resolved & (1 << lane) != 0 {
+                continue;
+            }
             let row = rows[lane];
             positions[lane] = if row == 0 {
                 if walked[lane] == 0 { self.size } else { walked[lane] - 1 }
@@ -201,8 +220,8 @@ impl PackedIndex<'_> {
         }
     }
 
-    fn extend_unique_match(&self, query: &[u8], anchor: usize, mut end: usize, row: usize) -> usize {
-        let mut position = self.position(row) + (end - anchor);
+    fn extend_unique_match(&self, query: &[u8], anchor: usize, mut end: usize, position: usize) -> usize {
+        let mut position = position + (end - anchor);
         let middle = self.size / 2;
         while end < query.len() && position < self.size && query[end] < 4 {
             let reverse = position >= middle;
@@ -235,6 +254,7 @@ impl PackedIndex<'_> {
         width: usize,
         active: &mut Vec<Interval>,
         emitted: &mut Vec<Interval>,
+        unique: &mut Option<(usize, usize, usize)>,
     ) -> usize {
         active.clear();
         emitted.clear();
@@ -247,7 +267,13 @@ impl PackedIndex<'_> {
         while end < query.len() && query[end] < 4 {
             // A unique interval retains its suffix-array row until the first mismatch.
             if previous == 1 && width == 1 && query.len() - end >= 8 {
-                end = self.extend_unique_match(query, anchor, end, forward);
+                let position = self.position(forward);
+                // Preserve the exact row and the first length known to be unique.
+                // Only the leftmost anchor shares its start with the final pass.
+                if anchor == 0 {
+                    *unique = Some((forward, position, end));
+                }
+                end = self.extend_unique_match(query, anchor, end, position);
                 break;
             }
             let code = 3 - query[end] as usize;
@@ -297,7 +323,8 @@ impl PackedIndex<'_> {
     }
 
     fn collect(&self, query: &[u8], minimum: usize, scratch: &mut Scratch) {
-        let Scratch {intervals, active, emitted} = scratch;
+        let Scratch {intervals, active, emitted, prefixes, unique} = scratch;
+        *unique = None;
         intervals.clear();
         let mut cursor = 0;
         while cursor < query.len() {
@@ -305,29 +332,55 @@ impl PackedIndex<'_> {
                 cursor += 1;
                 continue;
             }
-            cursor = self.anchor(query, cursor, 1, active, emitted);
+            cursor = self.anchor(query, cursor, 1, active, emitted, unique);
             intervals.extend(emitted.iter().copied().filter(|item| item.stop - item.start >= minimum));
         }
         let split_length = minimum + minimum / 2;
         for i in 0..intervals.len() {
             let interval = intervals[i];
             if interval.stop - interval.start >= split_length && interval.hits() <= 10 {
-                self.anchor(query, (interval.start + interval.stop) / 2, interval.hits() + 1, active, emitted);
+                self.anchor(query, (interval.start + interval.stop) / 2, interval.hits() + 1, active, emitted, unique);
                 intervals.extend(emitted.iter().copied().filter(|item| item.stop - item.start >= minimum));
             }
         }
         let limit = self.size + 1;
         cursor = 0;
-        while cursor < query.len() {
+        // A confirmed unique prefix through minimum+1 produces this same
+        // first interval in the final pass. Keep the duplicate and its order.
+        if let Some((row, _, length)) = *unique {
+            if length <= minimum + 1 && intervals.first().is_some_and(|hit|
+                hit.start == 0 && hit.stop > minimum && hit.low == row && hit.hits() == 1)
+            {
+                cursor = minimum + 1;
+                intervals.push(Interval {start: 0, stop: cursor, low: row, high: row + 1});
+            }
+        }
+        while cursor + minimum < query.len() {
             let start = cursor;
-            cursor += 1;
-            if query[start] >= 4 {
+            // An ambiguous base ends this interval. In the first minimum+1
+            // bases it necessarily precedes any possible emission.
+            if let Some(n) = query[start..=start + minimum].iter().position(|&b| b >= 4) {
+                cursor += n + 1;
                 continue;
             }
-            let base = query[start] as usize;
-            // Carry the forward interval alongside the reverse traversal.
-            let (mut forward, _) = self.extend(0, limit, base);
-            let (mut low, mut high) = self.extend(0, limit, 3 - base);
+            let prefix = &query[start..start + PREFIX_LEN];
+            let key = prefix.iter().fold(0usize, |v, &b| v * 4 + b as usize);
+            let (mut forward, mut low, mut high) = *prefixes[key].get_or_insert_with(|| {
+                let base = prefix[0] as usize;
+                let (mut forward, _) = self.extend(0, limit, base);
+                let (mut low, mut high) = self.extend(0, limit, 3 - base);
+                for &b in &prefix[1..] {
+                    let code = 3 - b as usize;
+                    let (left, right) = self.extend(low, high, code);
+                    let count = right - left;
+                    if count < high - low && count != 0 {
+                        forward += self.reverse_offset(low, high, code, count);
+                    }
+                    (low, high) = (left, right);
+                }
+                (forward, low, high)
+            });
+            cursor = start + PREFIX_LEN;
             while cursor < query.len() {
                 let code = query[cursor];
                 cursor += 1;
@@ -351,7 +404,8 @@ impl PackedIndex<'_> {
         }
     }
 
-    fn locate(&self, intervals: &[Interval], maximum_hits: usize, output: &mut Vec<u64>) {
+    fn locate(&self, intervals: &[Interval], maximum_hits: usize, output: &mut Vec<u64>,
+              unique: Option<(usize, usize, usize)>) {
         let header = output.len();
         output.extend_from_slice(&[0, 0]);
         let (mut repeat_start, mut repeat_stop, mut repeated) = (0, 0, 0);
@@ -359,13 +413,23 @@ impl PackedIndex<'_> {
         let (mut contig, mut contig_start, mut contig_stop) = (0, 0, 0);
         let mut points = [(0, 0, 0); LOCATE_WIDTH];
         let mut positions = [0; LOCATE_WIDTH];
-        let mut resolve = |points: &[(usize, usize, usize)]| {
+        // A known exact prefix proves an occurrence of every substring
+        // inside it. Only reuse that coordinate for a single-hit interval.
+        let prefix = unique.and_then(|(row, position, _)| {
+            intervals.iter().take_while(|hit| hit.start == 0)
+                .filter(|hit| hit.low == row && hit.hits() == 1)
+                .map(|hit| (position, hit.stop)).max()
+        });
+        let mut resolved = 0u32;
+        let mut resolve = |points: &[(usize, usize, usize)], positions: &mut [usize; LOCATE_WIDTH], resolved| {
             if points.len() == 1 {
-                positions[0] = self.position(points[0].2);
+                if resolved == 0 {
+                    positions[0] = self.position(points[0].2);
+                }
             } else {
-                self.sampled_positions(points, &mut positions);
+                self.sampled_positions(points, positions, resolved);
             }
-            for (&(start, stop, _), &position) in points.iter().zip(&positions) {
+            for (&(start, stop, _), &position) in points.iter().zip(positions.iter()) {
                 let length = stop - start;
                 if (position < limit && limit < position + length) || position + length > self.size {
                     continue;
@@ -396,27 +460,45 @@ impl PackedIndex<'_> {
             }
             let step = (interval.hits() / maximum_hits).max(1);
             for row in (low..high.min(low + maximum_hits * step)).step_by(step) {
+                if let Some((_, position, _)) = unique.filter(|x| x.0 == row) {
+                    positions[used] = position;
+                    resolved |= 1 << used;
+                } else if let Some((position, _)) = prefix.filter(|&(_, end)| interval.hits() == 1 && stop <= end) {
+                    positions[used] = position + start;
+                    resolved |= 1 << used;
+                }
                 points[used] = (start, stop, row);
                 used += 1;
                 if used == LOCATE_WIDTH {
-                    resolve(&points);
+                    resolve(&points, &mut positions, resolved);
+                    resolved = 0;
                     used = 0;
                 }
             }
         }
         if used != 0 {
-            resolve(&points[..used]);
+            resolve(&points[..used], &mut positions, resolved);
         }
         output[header] = ((output.len() - header - 2) / 4) as u64;
         output[header + 1] = (repeated + repeat_stop - repeat_start) as u64;
     }
 }
 
-#[derive(Default)]
 struct Scratch {
     intervals: Vec<Interval>,
     active: Vec<Interval>,
     emitted: Vec<Interval>,
+    prefixes: Vec<Option<Prefix>>,
+    unique: Option<(usize, usize, usize)>,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            intervals: Vec::new(), active: Vec::new(), emitted: Vec::new(),
+            prefixes: vec![None; PREFIX_COUNT], unique: None,
+        }
+    }
 }
 
 fn partition(items: &mut [Interval], start: usize, stop: usize, depth: u32) {
@@ -542,7 +624,7 @@ pub unsafe extern "C" fn seed_batch(
             }
             index.collect(query, 19, &mut scratch);
             order_intervals(&mut scratch.intervals);
-            index.locate(&scratch.intervals, 500, &mut output);
+            index.locate(&scratch.intervals, 500, &mut output, scratch.unique);
         }
         Box::into_raw(Box::new(Batch(output)))
     }).unwrap_or(ptr::null_mut())

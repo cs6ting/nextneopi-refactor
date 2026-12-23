@@ -44,6 +44,24 @@ export function table(title, columns, rows, className = "") {
   return view;
 }
 
+// Older reports can lack evidence references. Keep their original table layout.
+export function candidateTable(title, columns, records, values, className = "") {
+  const enabled = records.some((item) => item.evidence_url);
+  const rows = records.map((item) => {
+    const cells = values(item);
+    if (!enabled) return cells;
+    if (!item.evidence_url) return [...cells, "—"];
+    const button = node("button", "查看证据", "evidence-open");
+    button.type = "button";
+    button.setAttribute("data-evidence-url", item.evidence_url);
+    button.setAttribute("aria-haspopup", "dialog");
+    const name = item.id ?? [item.gene, item.peptide, item.hla].filter(Boolean).join(" · ");
+    if (name) button.setAttribute("aria-label", `查看证据 · ${name}`);
+    return [...cells, button];
+  });
+  return table(title, enabled ? [...columns, "证据"] : columns, rows, enabled ? className + " has-evidence" : className);
+}
+
 function caseAnchor(item) {
   return `case-${item.case_id}`;
 }
@@ -57,6 +75,7 @@ function reportIndex(item) {
   nav.setAttribute("aria-label", "报告目录");
   const list = node("ul");
   const entries = [["报告摘要", "#report-overview"], ...item.stages.map((stage, index) => [stage.title, `#${stageAnchor(item, index)}`])];
+  if (item.result?.candidates.some((row) => row.evidence_url)) entries.splice(1, 0, ["候选证据", "#candidate-explorer"]);
   for (const [text, href] of entries) {
     const item = node("li");
     item.append(link(text, href));
@@ -192,7 +211,13 @@ function candidateExplorer(item) {
   controls.append(queryLabel, statusLabel);
   const count = node("p", undefined, "muted candidate-count");
   count.setAttribute("aria-live", "polite");
-  const results = node("div");
+  const results = node("div", undefined, "candidate-scroll");
+  results.tabIndex = 0;
+  results.setAttribute("role", "region");
+  results.setAttribute("aria-label", "候选明细表");
+  if (candidates.some((row) => row.evidence_url)) {
+    explorer.append(node("h4", "候选证据"), node("p", "选择候选后可核对来源和筛选记录，也可以就这条记录提问。", "muted stage-note"));
+  }
   explorer.append(controls, count, results);
 
   function filter() {
@@ -204,14 +229,13 @@ function candidateExplorer(item) {
       results.replaceChildren(node("p", "没有符合条件的候选。", "muted stage-note"));
       return;
     }
-    const rows = matching.map((row) => {
+    const columns = provenance ? ["候选编号", "来源变异", "定相组", "排序", "筛选结果"] : ["候选编号", "筛选结果"];
+    results.replaceChildren(candidateTable("最终候选结果", columns, matching, (row) => {
       const state = node("span", row.passed ? "通过" : "未通过");
       if (row.passed) state.className = "passed";
       const variant = annotated.has(row.variant_id) ? link(row.variant_id, `#annotation-${row.variant_id}`) : row.variant_id ?? "—";
       return provenance ? [row.id, variant, row.phase_group ?? "—", row.rank ?? "—", state] : [row.id, state];
-    });
-    const columns = provenance ? ["候选编号", "来源变异", "定相组", "排序", "筛选结果"] : ["候选编号", "筛选结果"];
-    results.replaceChildren(table("最终候选结果", columns, rows, provenance ? "provenance-table" : ""));
+    }, provenance ? "provenance-table" : ""));
   }
 
   query.addEventListener("input", filter);

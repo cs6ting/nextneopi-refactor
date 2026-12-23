@@ -15,6 +15,7 @@ const byId = (id) => document.getElementById(id);
 
 let selected = null;
 let configured = false;
+let previewOnly = true;
 let busy = false;
 let submitting = false;
 let refreshing = false;
@@ -55,7 +56,7 @@ function showNotice() {
 }
 
 function updateButtons() {
-  byId("resume").disabled = busy || submitting;
+  byId("resume").disabled = previewOnly || busy || submitting;
 }
 
 function renderStatistics(totals, entries) {
@@ -265,7 +266,7 @@ function renderDetail(run) {
   if (!run) return;
   byId("selected-id").textContent = [run.run_id, run.attempt ? `第 ${run.attempt} 轮` : ""].filter(Boolean).join(" · ");
   byId("selected-state").replaceChildren(badge(run.state));
-  byId("resume").hidden = !resumable.has(run.state);
+  byId("resume").hidden = previewOnly || !resumable.has(run.state);
   const nodes = run.cases.map((item) => casePanel(item, run.run_id));
   if (run.versions?.length > 1) nodes.unshift(runVersions(run));
   if (run.error) nodes.unshift(element("p", run.error, "notice"));
@@ -280,6 +281,7 @@ async function refresh() {
   try {
     if (!configured) {
       const workflow = await api("/api/workflow");
+      previewOnly = Boolean(workflow.preview_only);
       const cases = workflow.examples.flatMap((group) => group.cases.map((item) => item.id));
       byId("case-count").textContent = cases.length;
       byId("case-names").textContent = cases.join(" · ");

@@ -5,12 +5,14 @@ from collections import defaultdict
 from contextlib import ExitStack
 from itertools import accumulate, groupby
 from operator import itemgetter
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .alignment_merge import _five_prime, _set_mates
 from .alignment_tags import annotate_read
 from .genome_intervals import load_targets
+from .dna_native import native_scores
 from .realignment_consensus import Indel, LocalRead, choose_realignment
 
 
@@ -108,8 +110,9 @@ def _apply_window(reads, reference, variants, chrom, platforms, contig_length):
     origin = max(0, boundaries[0][0] - PADDING)
     end = min(contig_length, max(last for _, last in boundaries) + PADDING)
     bases = reference.fetch(chrom, origin, end).upper().encode("ascii")
+    qualities = bytes if native_scores() is not None else tuple
     local = [LocalRead(read.reference_start - origin, read.query_sequence.upper().encode("ascii"),
-                       tuple(read.query_qualities), tuple(read.cigartuples), read.is_duplicate) for read in selected]
+                       qualities(read.query_qualities), tuple(read.cigartuples), read.is_duplicate) for read in selected]
     known = _known_indels(chrom, min(read.reference_start for read in selected),
                           max(read.reference_end for read in selected), origin, variants, selected)
     decision = choose_realignment(bases, local, known)
@@ -208,6 +211,53 @@ def _repair_mates(source, output, work, header, *, threads, memory, coordinate_e
         pysam.sort(*options, "-o", str(output), str(repaired))
 
 
+class _ShardBuffer:
+    """Keep a single sortable run, then spill in original order if it grows too large."""
+
+    def __init__(self, stack, raw, header, threads, memory):
+        from .alignment_order import _records_per_run
+
+        self.records = []
+        self.limit = _records_per_run(memory)
+        self.spill = None
+        self.stack = stack
+        self.args = (str(raw), "wb")
+        self.options = dict(header=header, threads=threads)
+
+    def write(self, read):
+        if self.spill is None:
+            self.records.append(read)
+            if len(self.records) < self.limit:
+                return
+            import pysam
+
+            self.spill = self.stack.enter_context(pysam.AlignmentFile(*self.args, **self.options))
+            for entry in self.records:
+                self.spill.write(entry)
+            self.records.clear()
+        else:
+            self.spill.write(read)
+
+
+def _buffered_repair(records, output, work, header, threads):
+    import pysam
+    from .alignment_order import _record_key
+    from .coordinate_order import sort_coordinate_bam
+
+    # Use exactly the same stable name/flag/HI ordering and pairing code.
+    records.sort(key=_record_key)
+    repaired = work / "mates.bam"
+    with pysam.AlignmentFile(str(repaired), "wb", header=header, threads=threads,
+                             format_options=[b"level=1"]) as stream:
+        for _, items in groupby(records, key=lambda read: read.query_name):
+            batch = list(items)
+            _repair_group(batch)
+            for read in batch:
+                stream.write(read)
+    records.clear()
+    sort_coordinate_bam((repaired,), output, work, threads)
+
+
 def write_realigned_bam(bam: Path, sequence: Path, selection: Path, target_list: Path, known: tuple[Path, ...],
                         output: Path, *, threads: int, memory: str, coordinate_engine: str = "samtools") -> None:
     import pysam
@@ -228,7 +278,16 @@ def write_realigned_bam(bam: Path, sequence: Path, selection: Path, target_list:
         allowed = defaultdict(list)
         for chrom, start, end in load_targets(selection, lengths):
             allowed[chrom].append((start - 1, end))
-        with pysam.AlignmentFile(str(raw), "wb", header=header, threads=threads) as stream:
+        buffered = coordinate_engine == "python" and os.environ.get("NEXTNEOPI_REALIGN_BUFFER", "native") == "native"
+        with ExitStack() as writers:
+            if buffered:
+                stream = _ShardBuffer(writers, raw, header, threads, memory)
+            else:
+                stream = writers.enter_context(pysam.AlignmentFile(str(raw), "wb", header=header, threads=threads))
             _write_records(source, reference, variants, stream, allowed, targets, platforms)
-        _repair_mates(raw, staged, work, header, threads=threads, memory=memory, coordinate_engine=coordinate_engine)
+        if buffered and stream.spill is None:
+            _buffered_repair(stream.records, staged, work, header, threads)
+            print("native-realign-buffer completed", flush=True)
+        else:
+            _repair_mates(raw, staged, work, header, threads=threads, memory=memory, coordinate_engine=coordinate_engine)
         staged.replace(output)

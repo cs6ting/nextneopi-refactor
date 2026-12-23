@@ -274,18 +274,28 @@ def do_task(plan: Plan, task: Task, run_dir: Path, attempt: int) -> str:
     return "SUCCEEDED"
 
 
-def compare_tsv(reference: Path, actual: Path) -> dict:
-    def read(path):
-        with path.open(newline="") as stream:
-            reader = csv.DictReader(stream, delimiter="\t")
-            if not reader.fieldnames or not set((*KEY_COLUMNS, BINDING_COLUMN)) <= set(reader.fieldnames):
-                raise ValueError(f"候选表缺少关键字段：{path}")
-            columns = sorted(reader.fieldnames)
-            rows = [tuple(row[column] for column in columns) for row in reader]
-        return columns, rows
+def canonical_tsv(path: Path, required=()):
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        reader = csv.reader(stream, delimiter="\t", strict=True)
+        header = next(reader, [])
+        if not header or "" in header or len(set(header)) != len(header):
+            raise ValueError(f"{path} 表头缺失或重复")
+        if not set(required) <= set(header):
+            raise ValueError(f"候选表缺少关键字段：{path}")
+        order = sorted(range(len(header)), key=header.__getitem__)
+        rows = []
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(header):
+                raise ValueError(f"{path} 第 {reader.line_num} 行列数与表头不符")
+            rows.append(tuple(row[i] for i in order))
+        return sorted(header), rows
 
-    original_cols, original_rows = read(reference)
-    current_cols, current_rows = read(actual)
+
+def compare_tsv(reference: Path, actual: Path) -> dict:
+    original_cols, original_rows = canonical_tsv(reference, (*KEY_COLUMNS, BINDING_COLUMN))
+    current_cols, current_rows = canonical_tsv(actual, (*KEY_COLUMNS, BINDING_COLUMN))
 
     def select(columns, rows, selected):
         indices = [columns.index(name) for name in selected]

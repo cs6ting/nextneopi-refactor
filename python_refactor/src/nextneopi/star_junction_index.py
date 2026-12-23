@@ -33,13 +33,16 @@ def _annotated_introns(gtf: Path, offsets: dict[bytes, int]):
     previous_gene = previous_transcript = None
     gene_position = 0
     current_exons = None
+    exon_number = 0
     with gtf.open("rb") as source:
         for index, line in enumerate(source):
-            if b"\texon\t" not in line or line.startswith(b"#"):
+            if line.startswith(b"#"):
                 continue
-            fields = line.split(b"\t", 8)
-            if len(fields) != 9 or fields[2] != b"exon" or fields[0] not in offsets:
+            fields = line.split(b"\t", 8) if b"\texon\t" in line else line.split(None, 8)
+            if len(fields) < 8 or fields[2] != b"exon" or fields[0] not in offsets:
                 continue
+            if len(fields) == 8:
+                fields.append(b"")
             contig, _, _, first, last, _, strand, _, attributes = fields
             beg, end = int(first), int(last)
             if not 0 < beg <= end:
@@ -50,8 +53,10 @@ def _annotated_introns(gtf: Path, offsets: dict[bytes, int]):
             else:
                 transcript_attr = _TRANSCRIPT.search(attributes)
                 gene_attr = _GENE.search(attributes)
-                transcript = transcript_attr[1] if transcript_attr else index
+                transcript = (transcript_attr[1] if transcript_attr else
+                              b"tr_%s_%d_%d_%d" % (contig, beg, end, exon_number))
                 gene = gene_attr[1] if gene_attr else b"MissingGeneID"
+            exon_number += 1
             if gene != previous_gene:
                 gene_position = genes.setdefault(gene, len(genes) + 1)
                 previous_gene = gene

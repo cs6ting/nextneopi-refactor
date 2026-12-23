@@ -143,3 +143,25 @@ def adjusted_qualities(reference, sequence, qualities, band, errors, gap_open, g
     result = _adjust(ref, seq, np.asarray(qualities, dtype=np.uint8), band, np.asarray(errors),
                      gap_open, gap_extend, np.asarray(blocks, dtype=np.int64), window_start)
     return result.tolist()
+
+
+@njit(cache=True, nogil=True)
+def _single_block(reference, sequence, qualities, errors, gap_open, gap_extend, offset):
+    states = _banded(reference, sequence, qualities, 7, errors, gap_open, gap_extend)
+    result = np.empty(len(qualities), dtype=np.uint8)
+    best = 0
+    for i in range(len(qualities)):
+        if states[i, 1] == 0 and states[i, 0] == offset + i:
+            best = max(best, states[i, 2])
+        result[i] = min(qualities[i], best)
+    best = 0
+    for i in range(len(qualities) - 1, -1, -1):
+        if states[i, 1] == 0 and states[i, 0] == offset + i:
+            best = max(best, states[i, 2])
+        result[i] = min(result[i], best)
+    return result
+
+
+def single_block_qualities(reference, sequence, qualities, errors, gap_open, gap_extend, offset):
+    return _single_block(reference.encode("ascii", errors="replace"), sequence.encode("ascii", errors="replace"),
+                         qualities, errors, gap_open, gap_extend, offset).tolist()

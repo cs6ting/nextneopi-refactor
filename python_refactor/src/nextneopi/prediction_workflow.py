@@ -3,6 +3,7 @@
 import argparse
 from functools import partial
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -11,11 +12,13 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+from .hla_order import order_record, replay_order
 from .splice_inputs import annotated_keys, junction_keys
 from .table_steps import merge_candidate_tables
 from .task_graph import ArtifactTask, execute_artifacts, file_stamp, write_status
 
 
+PREDICTION_HASH_SEED = "0"
 MHC_CLASSES = ("MHC_Class_I", "MHC_Class_II")
 TABLES = ("filtered", "all_epitopes")
 SUMMARY = "prediction-summary.json"
@@ -47,6 +50,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gtf", type=Path)
     parser.add_argument("--hla-file", required=True, type=Path)
     parser.add_argument("--algorithms", required=True)
+    parser.add_argument("--hla-merge-order", type=json.loads, help="Validated HLA order record for pVACseq")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--refresh-inputs", action="store_true", help=argparse.SUPPRESS)
@@ -82,7 +86,11 @@ def run_allele(
     unsupported_junctions = False
     with TemporaryDirectory(prefix="prediction-", dir=directory) as temporary, (directory / "prediction.log").open("wb") as log:
         root = Path(temporary)
-        result = subprocess.run([*command, str(root), *tail], stdout=log, stderr=subprocess.STDOUT, check=False)
+        # The pVACtools model adapters deduplicate peptide batches with sets.
+        # Stable iteration order prevents batch-dependent score drift.
+        env = dict(os.environ, PYTHONHASHSEED=PREDICTION_HASH_SEED)
+        result = subprocess.run([*command, str(root), *tail], stdout=log, stderr=subprocess.STDOUT,
+                                check=False, env=env)
         # The author workflow allows pVACsplice to finish without emitting a
         # pair of tables. Record tool errors separately from empty success.
         if result.returncode and not tail:
@@ -135,15 +143,19 @@ def prepare_splice_inputs(junctions: Path, vcf: Path, gtf: Path, sample: str, op
                            "variant_keys": len(variants), "matched_junction_keys": matches})
 
 
-def merge_alleles(case: str, tables: dict, receipts: dict[str, Path], merged: dict, summary: Path) -> None:
+def merge_alleles(case: str, tables: dict, receipts: dict[str, Path], merged: dict, summary: Path,
+                  *, order: dict | None = None) -> None:
     results = {allele: json.loads(path.read_text(encoding="utf-8")) for allele, path in receipts.items()}
     emitted = {allele: record["classes"] for allele, record in results.items()}
     unsupported_junctions = [allele for allele, record in results.items() if record.get("no_supported_junctions")]
     errors = {allele: record["exit_code"] for allele, record in results.items()
               if record["exit_code"] and allele not in unsupported_junctions}
+    # The first tied row wins. Never let scheduler completion or JSON key
+    # iteration decide the order, including after a partial cache restore.
+    names = sorted(emitted) if order is None else replay_order(list(emitted), order, case, "pvacseq")
     classes = {}
     for mhc, by_kind in merged.items():
-        contributing = [allele for allele in emitted if mhc in emitted[allele]]
+        contributing = [allele for allele in names if mhc in emitted[allele]]
         if contributing:
             classes[mhc] = contributing
         for kind, path in by_kind.items():
@@ -153,6 +165,7 @@ def merge_alleles(case: str, tables: dict, receipts: dict[str, Path], merged: di
                 path.touch()
     report = {"case": case, "state": "REVIEW_REQUIRED" if errors else "SUCCEEDED",
               "alleles": emitted, "classes": classes, "tool_errors": errors}
+    report["hla_merge_order"] = order_record(names, case, "pvacseq")
     if unsupported_junctions:
         report["no_supported_junctions"] = unsupported_junctions
     write_status(summary, report)
@@ -174,6 +187,9 @@ def launch(args: argparse.Namespace) -> dict:
     alleles = sorted({line.strip() for line in args.hla_file.read_text(encoding="utf-8").splitlines() if line.strip()})
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9*:+_.-]*", allele) for allele in alleles):
         raise ValueError(f"Invalid HLA allele in {args.hla_file}")
+    order = getattr(args, "hla_merge_order", None)
+    if order is not None:
+        replay_order(alleles, order, case, "pvacseq")  # reject stale records before running predictors
     algorithms = shlex.split(args.algorithms)
     if not algorithms:
         raise ValueError("Provide at least one pVACseq prediction algorithm")
@@ -264,15 +280,16 @@ def launch(args: argparse.Namespace) -> dict:
     receipt = work / "merged" / summary_name
     tasks["merge"] = ArtifactTask(
         tuple(tasks), (receipt, *(path for by_kind in merged.values() for path in by_kind.values())),
-        partial(merge_alleles, case, tables, receipts, merged, receipt),
+        partial(merge_alleles, case, tables, receipts, merged, receipt, order=order),
     )
     execute_artifacts(tasks, work / "prediction-execution.json", workers=args.workers, refresh_inputs=args.refresh_inputs, identity={
         "case": case, "inputs": identity_files(tuple(inputs)), "alleles": alleles,
+        "hla_merge_order": order,
         **({"tumor_sample_name": sample} if args.tumor_sample_name is not None else {}),
-        "algorithms": algorithms, "options": options,
+        "algorithms": algorithms, "options": options, "prediction_hash_seed": PREDICTION_HASH_SEED,
         **({"splice_peptide_engine": splice_engine} if splice else {}),
         "implementation": {module: file_stamp(Path(__file__).with_name(module)) for module in (
-            "prediction_workflow.py", "pvac_runtime.py", "pvac_scheduler.py", "pvac_models.py", "deepimmuno.py",
+            "prediction_workflow.py", "hla_order.py", "pvac_runtime.py", "pvac_scheduler.py", "pvac_models.py", "deepimmuno.py",
             "mhcflurry_native.py", "mhcnuggets_native.py", "bigmhc_native.py", "bigmhc_assets.py", "bigmhc_release.py",
             "netmhcstabpan.py", "pvac_reference.py",
             "protein_search.py", "candidate_filter.py", "peptide_fasta.py", "peptide_properties.py",

@@ -29,7 +29,21 @@ def bed_intervals(path: Path) -> dict[str, list[tuple[str, int, int]]]:
                 raise ValueError(f"{path}:{number}: invalid BED interval boundaries")
             if start != end:
                 regions[fields[0]].append((fields[0], start, end))
+    # BED coordinates are half-open. Each covered base belongs to the denominator once.
+    for chrom, entries in regions.items():
+        merged = []
+        for _, start, end in sorted(entries):
+            if merged and start <= merged[-1][2]:
+                merged[-1] = (chrom, merged[-1][1], max(merged[-1][2], end))
+            else:
+                merged.append((chrom, start, end))
+        regions[chrom] = merged
     return regions
+
+
+def _site(chrom: str, pos: int) -> tuple[str, int]:
+    # ccf_table adds a chr prefix even when the original VCF used bare chromosomes.
+    return chrom.removeprefix("chr").removeprefix("Chr"), pos
 
 
 def clonal_sites(ccf: Path, minimum_ccf: float, minimum_probability: float) -> set[tuple[str, int]]:
@@ -39,7 +53,7 @@ def clonal_sites(ccf: Path, minimum_ccf: float, minimum_probability: float) -> s
         if not {"Chr", "pos", "CCF", "pClonal"} <= set(rows.fieldnames or ()):
             raise ValueError(f"{ccf}: missing CCF fields")
         for row in rows:
-            site = (row["Chr"], int(row["pos"]))
+            site = _site(row["Chr"], int(row["pos"]))
             ccf_value, probability = row["CCF"], row["pClonal"]
             missing = {None, "", "NA", "."}
             classifications[site] = (ccf_value not in missing and probability not in missing
@@ -54,16 +68,21 @@ def variant_counts(vcf: Path, kind: str, sites: set[tuple[str, int]]) -> tuple[i
     with VariantFile(str(vcf)) as handle:
         if kind == "coding" and "CSQ" not in handle.header.info:
             raise ValueError(f"{vcf}: coding mutation load requires VEP CSQ annotations")
+        consequence = 1
+        if kind == "coding":
+            schema = handle.header.info["CSQ"].description.partition("Format:")[2].strip()
+            if schema:
+                consequence = schema.split("|").index("Consequence")
         for record in handle:
             if kind == "coding":
                 annotations = record.info.get("CSQ", ()) or ()
                 if isinstance(annotations, str):
                     annotations = annotations.split(",")
-                if not any(annotation and len(fields := annotation.split("|", 2)) > 1
-                           and CODING.intersection(fields[1].split("&")) for annotation in annotations):
+                if not any(annotation and len(fields := annotation.split("|", consequence + 1)) > consequence
+                           and CODING.intersection(fields[consequence].split("&")) for annotation in annotations):
                     continue
             total += 1
-            clonal += (record.contig, record.pos) in sites
+            clonal += _site(record.contig, record.pos) in sites
     return total, clonal
 
 
@@ -116,7 +135,8 @@ def calculate(args: argparse.Namespace) -> None:
     with AlignmentFile(str(args.tumor_bam), "rb") as tumor:
         contigs = [(name, length) for name, length in zip(tumor.references, tumor.lengths) if length > 40_000_000]
     jobs = [(args.tumor_bam, args.normal_bam, bed.get(name, []) if bed is not None else [(name, 1, length)],
-             bed is not None, args.min_BQ, args.min_coverage, args.fasta) for name, length in contigs]
+             bed is not None, args.min_BQ, args.min_coverage, args.fasta) for name, length in contigs
+            if bed is None or name in bed]
     if args.cpus == 1:
         coverage = sum(map(coverage_for_job, jobs))
     else:

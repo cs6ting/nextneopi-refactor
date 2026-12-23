@@ -11,13 +11,20 @@ _REMOVED_TRANSCRIPTS = {
     ("ENST00000580900", "chr9", "+"),
     ("ENSMUST00000124096", "chr7", "-"),
 }
-_BUCKET_COUNTS = (13, 29, 59, 127, 257, 541, 1109, 2357, 5087, 10273, 20753, 42043,
-                  85229, 172933, 351061, 712697, 1447153, 2938679, 5967347, 12117689)
+# libstdc++ in the Arriba 2.4 NeoFuse image grows on reaching its
+# threshold. Modern toolchains instead grow after exceeding it.
+_BUCKET_COUNTS = (3, 7, 17, 37, 79, 167, 337, 709, 1493, 3209, 6427, 12983, 26267,
+                  53201, 107897, 218971, 444487, 902483, 1832561, 3721303, 7556579,
+                  15345007, 31160981, 63278561)
 _MAX_GENE_SPAN = 3_000_000
 
 
 def _reference_order(by_gene):
     """Rank annotated genes and contigs in their reference annotation order."""
+    if hasattr(by_gene, "gene_order") and hasattr(by_gene, "contig_order"):
+        # The native reader has already discarded malformed transcripts.
+        # Preserve assembly order and every dummy region's original ID.
+        return dict(by_gene.gene_order), dict(by_gene.contig_order)
     gene_ids, contigs = {}, {}
     for gene, transcripts in by_gene.items():
         if not transcripts:
@@ -41,7 +48,7 @@ def _bucket_order(entries):
     sizes = iter(_BUCKET_COUNTS)
     size = 0
     for index, entry in enumerate(entries):
-        if index == size:
+        if index + 1 >= size:
             size = next(sizes)
             rebuilt = {}
             for bucket in reversed(buckets.values()):
@@ -74,7 +81,18 @@ def _active_key_order(names, by_gene):
         return gene_ids[gene_a], gene_ids[gene_b], front[0], back[0], front[1], back[1], front[2], back[2]
 
     projected = {key: fields(key) for key in names}
-    ordered = sorted(names, key=lambda key: (names[key], projected[key]))
+    # Arriba hashes by the numeric GTF ID, but inserts combinations of
+    # overlapping annotations in the reference reader's gene_set_t order.
+    # Those distinct orders only compete within the same physical hit.
+    ranks = getattr(by_gene, "gene_set_order", {})
+
+    def insertion_key(key):
+        record = projected[key]
+        a, b = record[:2]
+        return names[key], ranks.get(a, a), ranks.get(b, b), record
+
+    ordered = sorted(names, key=insertion_key)
+
     def hashed():
         for key in ordered:
             result = 0

@@ -1,9 +1,10 @@
-"""Publish fusion-junction peptides and join independently supplied binding scores."""
+"""Publish fusion-junction peptides with supplied or locally generated binding scores."""
 
 import csv
 from itertools import groupby
 from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from pysam import FastxFile
 
@@ -146,7 +147,8 @@ def write_fusion_reports(breakpoints: Path, proteins: Path, hla: Path, tpm: Path
                          scores: Path | None = None, max_rank: float = 2, max_affinity: float = 500,
                          class_i: tuple[int, ...] = (8, 9, 10, 11),
                          class_ii: tuple[int, ...] = tuple(range(15, 26)), require_scores: bool = False,
-                         neofuse_layout: bool = False) -> None:
+                         neofuse_layout: bool = False, scorer_image: Path | None = None,
+                         intra_op_threads: int = 1) -> None:
     """Write fusion reports from scored peptide and HLA pairs.
 
     NeoFuse layout uses input event order and the supplied score text. Its
@@ -160,7 +162,22 @@ def write_fusion_reports(breakpoints: Path, proteins: Path, hla: Path, tpm: Path
     calls = _alleles(hla)
     layout = tuple((mhc, _junction_peptides(proteins, lengths))
                    for mhc, lengths in (("I", class_i), ("II", class_ii)))
-    predictions = _score_table(scores, require_best_allele=bool(neofuse_layout and calls["II"] and layout[1][1]))
+    need_winners = bool(neofuse_layout and calls["II"] and layout[1][1])
+    if scorer_image is None:
+        predictions = _score_table(scores, require_best_allele=need_winners)
+    else:
+        if scores is not None:
+            raise ValueError("Choose either a supplied fusion score table or a NeoFuse image")
+        if not neofuse_layout:
+            raise ValueError("Local NeoFuse scoring requires the neofuse report layout")
+        from .fusion_scoring import write_fusion_scores
+
+        with TemporaryDirectory(dir=products[0].parent, prefix=".scores-") as directory:
+            generated = Path(directory) / "scores.tsv"
+            write_fusion_scores(proteins, hla, scorer_image, generated, class_i=class_i, class_ii=class_ii,
+                                intra_op_threads=intra_op_threads)
+            predictions = _score_table(generated, require_best_allele=need_winners)
+        require_scores = True
     if require_scores:
         for mhc, peptides in layout:
             if not _has_usable_scores(peptides, calls[mhc], predictions, require_affinity=mhc == "I"):

@@ -1,8 +1,9 @@
 [project]
 name = "nextneopi-workflow"
-version = "0.1.0"
-description = "Local walking skeleton for the nextNEOpi Python workflow"
+version = "0.2.0"
+description = "Python nextNEOpi workflow with pinned accuracy and acceleration profiles"
 requires-python = ">=3.11,<3.12"
+license-files = ["LICENSES/*.txt"]
 dependencies = [
     "multipart>=1.3,<2",
     "numpy>=1.26,<3",
@@ -17,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+orchestration = ["langgraph>=1.0,<2", "langgraph-checkpoint-sqlite>=3,<4"]
 performance = ["numba>=0.66,<0.67"]
 model-io = ["h5py>=3.10,<4"]
 
@@ -24,9 +26,19 @@ model-io = ["h5py>=3.10,<4"]
 nextneopi = "nextneopi.cli:main"
 nextneopi-web = "nextneopi.web:main"
 
+[tool.setuptools]
+# Only ship declared resources. Compiled kernels belong in a runtime cache.
+include-package-data = false
+
 [tool.setuptools.package-data]
-nextneopi = ["web_ui/*.html", "web_ui/*.css", "web_ui/*.js", "fonts/*.ttf", "fonts/*.txt", "bwa_*.rs"]
+nextneopi = [
+    "web_ui/*.html", "web_ui/*.css", "web_ui/*.js",
+    "research_data/*.csv", "research_data/*.json",
+    "fonts/*.ttf", "fonts/*.txt",
+    "**/bwa_*.rs", "**/*.cu", "**/*.cuh",
+    "**/*.c", "**/*.cc", "**/*.cpp", "**/*.h", "**/*.hpp",
+]
 
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"

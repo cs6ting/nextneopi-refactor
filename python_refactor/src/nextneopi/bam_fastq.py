@@ -6,7 +6,7 @@ from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from pysam import AlignedSegment, AlignmentFile, sort
+from pysam import AlignedSegment, AlignmentFile, sort, view
 
 
 QUALITY_ASCII = bytes((value + 33) % 256 for value in range(256))
@@ -57,18 +57,19 @@ def extract_mhc_fastq(marked: Path, outputs: tuple[Path, ...], region: str, work
     with TemporaryDirectory(prefix="mhc-", dir=work) as temporary:
         scratch = Path(temporary)
         selected = scratch / "selected.bam"
-        with AlignmentFile(str(marked), "rb", require_index=True, threads=threads) as source, AlignmentFile(
-            str(selected), "wb0", template=source, threads=threads
-        ) as target:
-            for read in source.fetch(region=region):
-                target.write(read)
-            # Indexed per-contig counts identify placed unmapped reads; the star iterator yields unplaced reads.
-            for contig in source.get_index_statistics():
-                if contig.unmapped:
-                    for read in source.fetch(contig.contig):
-                        if read.is_unmapped:
-                            target.write(read)
-            for read in source.fetch("*"):
-                if read.is_unmapped:
+        # Limit the regional iterator to the indexed interval. Keep flag-4
+        # selection independent: paired records can have coordinates even
+        # when unmapped, and the interval and flag selections may overlap.
+        unmapped = scratch / "unmapped.bam"
+        with AlignmentFile(str(marked), "rb", require_index=True, threads=threads) as source:
+            with AlignmentFile(str(selected), "wb0", template=source) as target:
+                for read in source.fetch(region=region):
                     target.write(read)
+                # Scan in HTSlib rather than materializing every aligned record
+                # in Python. Coordinate-sorted input places no-coordinate reads last.
+                view("--no-PG", "-u", "-f", "4", "-@", str(max(0, threads - 1)),
+                     "-o", str(unmapped), str(marked), catch_stdout=False)
+                with AlignmentFile(str(unmapped), "rb") as filtered:
+                    for read in filtered.fetch(until_eof=True):
+                        target.write(read)
         write_fastq(selected, outputs, scratch, threads=threads, casava_names=len(outputs) == 2)

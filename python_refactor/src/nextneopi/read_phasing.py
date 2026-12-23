@@ -268,30 +268,34 @@ def _heterozygous_site(record, sample):
     return Site(record.start, tuple(record.alleles[i] for i in order))
 
 
-def _phase_record_line(record, phase, sample):
-    if phase is None:
-        return str(record)
-    record.samples[sample]["HP"] = (phase.first, phase.second)
-    if phase.inconsistent:
-        record.info["PhasingInconsistent"] = True
-    if phase.quality is None:
-        return str(record)
-    record.samples[sample]["PQ"] = phase.quality
-    # htslib's float formatter loses decimal places for high PQ values.
-    columns = str(record).rstrip("\n").split("\t")
-    values = columns[9].split(":")
-    values[list(record.format).index("PQ")] = f"{phase.quality:.2f}"
-    columns[9] = ":".join(values)
-    return "\t".join(columns) + "\n"
+def _phase_record_line(record, phase, sample, *, original=None):
+    # Retain the input tokens. htslib re-serializes QUAL, INFO and sample floats
+    # with limited precision, even for fields unaffected by phasing.
+    fields = (str(record) if original is None else original).rstrip("\r\n").split("\t")
+    info = [] if fields[7] == "." else fields[7].split(";")
+    names = fields[8].split(":") if fields[8] != "." else []
+    genotype = dict(zip(names, fields[9].split(":")))
+    if phase is not None:
+        genotype["HP"] = f"{phase.first},{phase.second}"
+        if phase.inconsistent and "PhasingInconsistent" not in info:
+            info.append("PhasingInconsistent")
+        if phase.quality is not None:
+            genotype["PQ"] = f"{phase.quality:.2f}"
+    fields[7] = ";".join(sorted(info, key=lambda item: item.partition("=")[0])) or "."
+    order = sorted(set(names) | genotype.keys(), key=lambda key: (key != "GT", key))
+    fields[8] = ":".join(order) or "."
+    fields[9] = ":".join(genotype.get(key, ".") for key in order) or "."
+    return "\t".join(fields) + "\n"
 
 
 def write_read_phasing(vcf: Path, bam: Path, selection: Path, output: Path) -> None:
-    from pysam import AlignmentFile, VariantFile
+    from pysam import AlignmentFile, TabixFile, VariantFile
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="phase-", dir=output.parent) as work:
         plain = Path(work) / "phased.vcf"
-        with AlignmentFile(str(bam), "rb", require_index=True) as reads, VariantFile(str(vcf)) as source:
+        with (AlignmentFile(str(bam), "rb", require_index=True) as reads, VariantFile(str(vcf)) as source,
+              TabixFile(str(vcf)) as text):
             sample, = source.header.samples
             header = source.header.copy()
             if "HP" not in header.formats:
@@ -310,8 +314,13 @@ def write_read_phasing(vcf: Path, bam: Path, selection: Path, output: Path) -> N
                     if chrom not in source.header.contigs:
                         continue
                     starts, stops = zip(*spans, strict=True)
-                    records, sites, rows = [], [], []
-                    for record in source.fetch(chrom, starts[0], stops[-1]):
+                    records, sites, rows, originals = [], [], [], []
+                    region = chrom, starts[0], stops[-1]
+                    for record, line in zip(source.fetch(*region), text.fetch(*region), strict=True):
+                        tokens = line.split("\t", 5)
+                        if (tokens[0], int(tokens[1]), tokens[3], tokens[4]) != (
+                                record.chrom, record.pos, record.ref, ",".join(record.alts or (".",))):
+                            raise ValueError("Phasing text and genotype streams differ")
                         i = bisect_right(stops, record.start)
                         if i == len(starts) or record.stop <= starts[i]:
                             continue
@@ -319,6 +328,7 @@ def write_read_phasing(vcf: Path, bam: Path, selection: Path, output: Path) -> N
                             sites.append(site)
                             rows.append(len(records))
                         records.append(record)
+                        originals.append(line)
                     positions = sorted({record.start for record in records})
                     covered, evidence = _bam_evidence(reads, chrom, positions, sites, sample)
                     phase_sites = [(row, site) for row, site in zip(rows, sites, strict=True) if site.position in covered]
@@ -328,6 +338,5 @@ def write_read_phasing(vcf: Path, bam: Path, selection: Path, output: Path) -> N
                     for index, record in enumerate(records):
                         if record.start not in covered:
                             continue
-                        record.translate(header)
-                        target.write(_phase_record_line(record, results.get(index), sample))
+                        target.write(_phase_record_line(record, results.get(index), sample, original=originals[index]))
         pack_vcf(plain, output)

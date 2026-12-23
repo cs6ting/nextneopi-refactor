@@ -1,0 +1,155 @@
+/* Row actions stay in reach when the results table scrolls sideways. */
+.candidate-explorer { margin: 14px 0 12px; }
+.candidate-explorer h4 { margin: 0 0 4px; font-size: 1rem; }
+.candidate-scroll { max-width: 100%; overflow-x: auto; }
+.candidate-scroll .has-evidence { min-width: 310px; }
+.candidate-scroll .provenance-table { min-width: 560px; }
+.candidate-scroll .provenance-table th:nth-child(4) { width: 56px; }
+.candidate-scroll .provenance-table th:nth-child(5) { width: 84px; }
+.has-evidence th, .has-evidence td { vertical-align: middle; }
+.has-evidence th:last-child, .has-evidence td:last-child {
+  position: sticky;
+  right: 0;
+  width: 104px;
+  text-align: center;
+  box-shadow: -1px 0 0 var(--line);
+}
+.has-evidence td:last-child { background: white; }
+.has-evidence tbody tr:is(:hover, :focus-within) td { background: #f2f8f5; }
+.evidence-open, .evidence-jump {
+  min-height: 32px;
+  border: 1px solid #c2ddcf;
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: .84rem;
+  font-weight: 650;
+  white-space: nowrap;
+  background: white;
+  color: var(--green);
+}
+.evidence-open:hover, .evidence-jump:hover { background: var(--soft); border-color: var(--green); }
+
+html:has(.evidence-dialog[open]) { overflow: hidden; }
+.evidence-dialog {
+  --gutter: clamp(16px, 4vw, 28px);
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(100%, 624px);
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: white;
+  color: var(--ink);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  box-shadow: -6px 0 38px #08241a24;
+}
+.evidence-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.evidence-dialog::backdrop { background: #102e2859; }
+.evidence-dialog > header, .evidence-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.evidence-dialog > header { padding: 14px var(--gutter); border-bottom: 1px solid var(--line); }
+.evidence-dialog h2, .evidence-dialog h3, .evidence-dialog h4 { margin: 0; }
+.evidence-dialog h2 { font-size: 1.12rem; margin-right: auto; }
+.evidence-dialog h3 { font-size: 1.02rem; }
+.evidence-dialog p { font-size: .9rem; }
+.evidence-close {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 0;
+  width: 36px;
+  height: 36px;
+  font: 1.65rem/1 system-ui, sans-serif;
+  background: #f2f6f4;
+  color: var(--ink);
+}
+.evidence-close:hover { background: #e3eee8; }
+.evidence-body { padding: 20px var(--gutter) 32px; overflow-y: auto; overscroll-behavior: contain; }
+.evidence-summary { padding-bottom: 16px; }
+.evidence-summary .muted { font-size: .84rem; }
+.evidence-summary h3 { font-size: 1.32rem; }
+.evidence-summary .evidence-line { margin: 7px 0 10px; }
+.evidence-summary .status { flex-shrink: 0; }
+.status[data-tone="muted"] { background: #e9eff1; color: #475360; }
+.evidence-limits { padding: 12px 15px; margin-bottom: 16px; border-radius: 9px; background: #fff7e7; color: #754713; }
+.evidence-limits h3 { margin-bottom: 4px; font-size: .9rem; }
+.evidence-limits p { font-size: .86rem; }
+.evidence-limits p + p { margin-top: 4px; }
+
+.evidence-fields { border-top: 1px solid var(--line); padding-block: 14px; }
+.evidence-fields summary { cursor: pointer; font-weight: 680; color: var(--green); }
+.evidence-fields summary small { font-weight: 500; color: var(--muted); margin-left: 8px; }
+.evidence-fields dl {
+  display: grid;
+  grid-template-columns: minmax(0, 34%) minmax(0, 1fr);
+  gap: 7px 14px;
+  margin: 12px 0 0;
+  font-size: .88rem;
+  line-height: 1.5;
+}
+.evidence-fields dt { color: var(--muted); }
+.evidence-column { display: block; font-size: .76rem; }
+.evidence-fields dd { margin: 0; font-weight: 590; font-variant-numeric: tabular-nums; }
+.evidence-dialog .evidence-source {
+  margin-top: 4px;
+  font: .78rem/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  color: var(--muted);
+}
+.evidence-fields.comparison { background: #eef5fc; border: 0; padding: 13px 15px; border-radius: 9px; margin-bottom: 15px; }
+.evidence-fields.comparison summary { color: #275273; }
+.evidence-questions { background: #f2f8f5; padding: 17px; border-radius: 12px; margin-top: 8px; }
+.evidence-questions .evidence-line { flex-wrap: wrap; }
+.evidence-questions small { color: var(--green); font-weight: 640; }
+.evidence-questions .muted { margin-top: 6px; font-size: .84rem; }
+.evidence-prompts { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 11px; }
+.evidence-prompts button {
+  padding: 6px 9px;
+  font-size: .84rem;
+  color: var(--green);
+  border: 1px solid #bfd6cb;
+  border-radius: 8px;
+  background: white;
+  text-align: left;
+}
+.evidence-prompts button:hover:enabled { border-color: var(--green); }
+.evidence-questions form { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 8px; margin-top: 12px; }
+.evidence-questions textarea {
+  font: inherit;
+  font-size: .93rem;
+  line-height: 1.5;
+  color: var(--ink);
+  border: 1px solid #acc5b9;
+  border-radius: 8px;
+  resize: vertical;
+  padding: 8px 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+}
+.evidence-answer:not(:empty) { margin-top: 14px; padding-top: 14px; border-top: 1px solid #c9ded4; font-size: .88rem; }
+.evidence-answer strong { color: var(--green); }
+.evidence-answer .evidence-answer-text { white-space: pre-wrap; margin: 6px 0; }
+.evidence-answer h4 { margin-top: 12px; }
+.evidence-citations { margin: 0; padding-left: 22px; }
+.evidence-citations li { margin-top: 6px; }
+.evidence-citations li::marker { color: var(--green); font-weight: 690; }
+
+@media (max-width: 560px) {
+  .evidence-questions { padding: 14px; }
+  .evidence-questions textarea, .candidate-controls :is(input, select), .published-header input { font-size: 1rem; }
+  .evidence-open, .evidence-jump, .evidence-prompts button { min-height: 38px; }
+  .evidence-fields dl { gap: 6px 10px; }
+  .has-evidence th:last-child, .has-evidence td:last-child { width: 94px; }
+}
+@media print {
+  .evidence-dialog, .evidence-dialog::backdrop, .has-evidence :is(th, td):last-child { display: none !important; }
+  .candidate-scroll { overflow: visible; }
+}

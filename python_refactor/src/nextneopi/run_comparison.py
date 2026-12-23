@@ -3,17 +3,20 @@
 from collections import Counter
 import csv
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from itertools import zip_longest
 import math
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
-from .acceptance import compare_tsv
+from .acceptance import canonical_tsv, compare_tsv
 from .application import encode_json, read_json, write_atomic
 from .config import IDENTIFIER, sha256_file
 from .dna_workflow import CORE_TASKS, DNA_ROLES, SAMPLE_STATUS_SUFFIX
 from .native_pipeline import RUN_STATUS
 from .prediction_workflow import MHC_CLASSES, SPLICE_SUMMARY, SUMMARY, TABLES
+from .task_graph import file_stamp
 from .upstream_ports import DNA_ALIGN_PROCESSES, DNA_RECAL_PROCESSES
 
 
@@ -61,6 +64,19 @@ MODULES = {
         "{neo}/Class_*/**/*_ref_match.tsv",
     ), required=False),
     "MOD-14": Module("病例报告", ("{neo}/*_sample_info.tsv",)),
+}
+
+# Check these intermediates whenever the reference run published them.
+# A native-only intermediate remains explicitly unverified in native_audit.
+INTERMEDIATES = {
+    "MOD-03": ("{analysis}/QC/alignments/*.flagstat.txt", "{analysis}/QC/alignments/*.mosdepth.*.txt"),
+    "MOD-04": ("{analysis}/03_baserecalibration/*_recalibrated_realign.bam",),
+    "MOD-05": ("{analysis}/04_variations/haplotypecaller/*_germline_filtered.vcf.gz",),
+    "MOD-06": ("{analysis}/05_vep/tables/*/*_vep.txt", "{analysis}/06_proteinseq/*_hc_*.fa"),
+    "MOD-07": ("{analysis}/10_HLA_typing/Optitype/*_result.tsv", "{analysis}/10_HLA_typing/HLA-HD/*_final.result.txt"),
+    "MOD-08": ("{analysis}/08_CNVs/ASCAT3/*.cnvs.txt", "{analysis}/08_CNVs/controlFREEC/*_ratio.txt"),
+    "MOD-10": ("{analysis}/04_expression/*_vep_somatic_gx.vcf.gz",),
+    "MOD-11": ("{analysis}/11_Fusions/native_breakpoints/*.tsv", "{analysis}/11_Fusions/native_breakpoints/*.fa"),
 }
 
 
@@ -114,6 +130,24 @@ def artifacts(directory: Path, module: Module, case: str) -> set[Path]:
     }
 
 
+def _unregistered_clone_tables(directory, case, files):
+    """Never credit a prior run's split table as an output of the current role."""
+    base = Path("analyses") / case / "15_BCR_TCR"
+    unregistered = set()
+    for role in ("tumor_DNA", "normal_DNA", "tumor_RNA"):
+        receipt = directory / base / f"{role}-mixcr.json"
+        if not receipt.is_file():
+            continue
+        # Results may have been copied to a different local root.
+        names = {Path(item).name for item in read_json(receipt)["files"]}
+        prefix = f"{case}_{role}_mixcr.clones"
+        for path in files:
+            if (path.parent == base and path.name not in names and
+                    (path.name == prefix + ".tsv" or path.name.startswith(prefix + "_"))):
+                unregistered.add(path)
+    return unregistered
+
+
 def sequence_digest(path: Path) -> dict:
     import pysam
 
@@ -142,34 +176,40 @@ def same_numeric(left: str, right: str) -> bool:
     if left == right:
         return True
     try:
-        return math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
-    except ValueError:
+        a, b = Decimal(left), Decimal(right)
+        if not (a.is_finite() and b.is_finite()):
+            return False
+        if a == a.to_integral_value() and b == b.to_integral_value():
+            return a == b
+        return abs(a - b) <= max(Decimal("1e-12"), Decimal("1e-9") * max(abs(a), abs(b)))
+    except (InvalidOperation, ValueError):
         return False
 
 
 def tabular_metric(reference: Path, actual: Path) -> tuple[bool, dict]:
-    original_lines, current_lines = reference.read_text().splitlines(), actual.read_text().splitlines()
     if reference.name.endswith("_hlas.txt"):
-        lhs, rhs = set(original_lines), set(current_lines)
-        return lhs == rhs, {"reference_alleles": sorted(lhs), "actual_alleles": sorted(rhs)}
-    changed = 0
-    for before, after in zip(original_lines, current_lines):
-        lhs, rhs = before.split("\t"), after.split("\t")
-        if len(lhs) != len(rhs) or not all(same_numeric(a, b) for a, b in zip(lhs, rhs)):
-            changed += 1
-    changed += abs(len(original_lines) - len(current_lines))
-    return not changed, {"reference_lines": len(original_lines), "actual_lines": len(current_lines), "changed_lines": changed}
+        lhs, rhs = sorted(reference.read_text().splitlines()), sorted(actual.read_text().splitlines())
+        return bool(lhs) and lhs == rhs, {"reference_alleles": lhs, "actual_alleles": rhs}
+    original_lines = current_lines = changed = 0
+    with reference.open() as original, actual.open() as current:
+        for before, after in zip_longest(original, current):
+            original_lines += before is not None
+            current_lines += after is not None
+            if before == after:
+                continue
+            if before is None or after is None:
+                changed += 1
+                continue
+            lhs, rhs = before.rstrip("\n").split("\t"), after.rstrip("\n").split("\t")
+            if len(lhs) != len(rhs) or not all(same_numeric(a, b) for a, b in zip(lhs, rhs)):
+                changed += 1
+    return bool(original_lines) and not changed, {
+        "reference_lines": original_lines, "actual_lines": current_lines, "changed_lines": changed}
 
 
 def unordered_table_metric(reference: Path, actual: Path) -> tuple[bool, dict]:
-    def read(path):
-        with path.open(newline="") as stream:
-            rows = csv.DictReader(stream, delimiter="\t")
-            columns = sorted(rows.fieldnames or ())
-            return columns, [tuple(row[name] for name in columns) for row in rows]
-
-    columns_before, rows_before = read(reference)
-    columns_after, rows_after = read(actual)
+    columns_before, rows_before = canonical_tsv(reference)
+    columns_after, rows_after = canonical_tsv(actual)
     before, after = Counter(rows_before), Counter(rows_after)
     missing, extra = (before - after).total(), (after - before).total()
     same_columns = bool(columns_before) and columns_before == columns_after
@@ -218,7 +258,7 @@ def compare_artifact(reference: Path, actual: Path, module: str, *, fastqc_prefi
         def fastqc_data(path):
             with ZipFile(path) as archive:
                 entries = [item for item in archive.namelist() if item.rsplit("/", 1)[-1] in {"fastqc_data.txt", "summary.txt"}]
-                if len(entries) != 2:
+                if len(entries) != 2 or len({Path(item).name for item in entries}) != 2:
                     raise ValueError(f"{path}: FastQC 报告缺少指标文件")
                 digests = {}
                 for entry in entries:
@@ -352,6 +392,68 @@ def prediction_migration(
             "nextflow_case_tasks": observed[process]}
 
 
+def audit_native(native: dict, manifest: Path, compared: set[Path]) -> dict:
+    """Separate execution integrity, reference coverage and wall-clock measurements."""
+    def canonical(path):
+        # Resolve aliases of the run directory, keeping the published symlink name.
+        return path.parent.resolve() / path.name
+
+    compared = {canonical(path) for path in compared}
+    identity = native.get("identity") or {}
+    tasks = native["tasks"]
+    errors = []
+    digest = sha256(manifest.read_text().encode()).hexdigest()
+    if identity.get("manifest_sha256") != digest:
+        errors.append("manifest_sha256")
+    if identity.get("until") != "report":
+        errors.append("incomplete_run_scope")
+    planned = set(identity.get("planned_tasks", ()))
+    if not planned:
+        errors.append("missing_plan")
+    elif planned != set(tasks):
+        errors.extend(f"missing_task:{key}" for key in sorted(planned - tasks.keys()))
+        errors.extend(f"unexpected_task:{key}" for key in sorted(tasks.keys() - planned))
+    for filename, stamp in identity.get("inputs", {}).items():
+        try:
+            if file_stamp(Path(filename)) == stamp:
+                continue
+        except OSError:
+            pass
+        errors.append(f"input_changed:{filename}")
+    details = {}
+    recorded = set()
+    for name, item in tasks.items():
+        outputs, stamps = item.get("outputs", []), item.get("fingerprints", [])
+        tracked = {path: canonical(Path(path)) for path in outputs}
+        recorded.update(tracked.values())
+        changed = []
+        for filename, stamp in zip_longest(outputs, stamps):
+            if filename:
+                try:
+                    path = Path(filename)
+                    if path.is_file() and file_stamp(path) == stamp:
+                        continue
+                except OSError:
+                    pass
+            changed.append(filename)
+        if not outputs or changed:
+            errors.append(f"artifact_integrity:{name}")
+        checked = [path for path in outputs if tracked[path] in compared]
+        details[name] = {"state": item["state"], "elapsed_seconds": item.get("elapsed_seconds"),
+                         "start_offset_seconds": item.get("start_offset_seconds"),
+                         "parents": item.get("parents"), "outputs": len(outputs), "changed": changed,
+                         "compared": checked, "uncompared": [path for path in outputs if path not in checked]}
+    errors.extend(f"untracked_artifact:{path}" for path in sorted(compared - recorded))
+    computed = {key: row["elapsed_seconds"] for key, row in details.items()
+                if row["state"] == "SUCCEEDED" and row["elapsed_seconds"] is not None}
+    return {"errors": errors, "tasks": details, "attempt": native.get("attempt"), "workers": native.get("workers"),
+            "source_sha256": identity.get("source_sha256"), "config_sha256": identity.get("config_sha256"),
+            "manifest_sha256": identity.get("manifest_sha256"),
+            "preparation_seconds": native.get("preparation_seconds"), "graph_seconds": native.get("elapsed_seconds"),
+            "states": dict(Counter(row["state"] for row in details.values())),
+            "slowest_executed": sorted(computed, key=computed.get, reverse=True)[:10]}
+
+
 def compare_runs(baseline: Path, actual: Path, manifest: Path, output: Path) -> dict:
     baseline, actual = outputs(baseline), outputs(actual)
     if baseline == actual:
@@ -366,7 +468,10 @@ def compare_runs(baseline: Path, actual: Path, manifest: Path, output: Path) -> 
         native = read_json(native_status)
         observed_tasks = Counter()
         observed_incomplete = []
-        required = {"reference"} | {f"{case}/sample_report" for case in cases}
+        required = {"reference", "multiqc"} | {f"{case}/{task}" for case in cases for task in (
+            "tumor_DNA.dna", "normal_DNA.dna", "mutect2", "varscan", "strelka", "consensus", "vep",
+            "vep_pick", "germline", "hla", "ascat", "sequenza", "purity", "ccf", "pvacseq",
+            "protein_matches", "sample_report")}
         required.update(f"{case}/rna_evidence" for case, rna in cases.items() if rna)
         remaining = required.difference(native["tasks"])
         for name, report in native["tasks"].items():
@@ -410,10 +515,21 @@ def compare_runs(baseline: Path, actual: Path, manifest: Path, output: Path) -> 
     good = ((dna is None or dna["state"] == "PASS") and prediction_ok
             and not (missing_tasks or extra_tasks or expected_incomplete or observed_incomplete))
     reports = {}
+    compared = set()
     for case, rna in cases.items():
         modules = {"MOD-01": {"name": "输入与病例清单", "state": "MANIFEST_CHECKED", "tumor_rna": rna}}
         for code, module in MODULES.items():
             reference_files, actual_files = artifacts(baseline, module, case), artifacts(actual, module, case)
+            unregistered = set()
+            if code == "MOD-13":
+                unregistered = _unregistered_clone_tables(actual, case, actual_files)
+                actual_files -= unregistered
+            primary = reference_files.copy()
+            if code in INTERMEDIATES:
+                supplement = Module(module.name, INTERMEDIATES[code])
+                published = artifacts(baseline, supplement, case)
+                reference_files.update(published)
+                actual_files.update(published & artifacts(actual, supplement, case))
             results = {}
             pairs = (fastqc_pairs(reference_files, actual_files, case) if code == "MOD-03" else
                      [(path, path) for path in sorted(reference_files & actual_files)])
@@ -421,31 +537,37 @@ def compare_runs(baseline: Path, actual: Path, manifest: Path, output: Path) -> 
                 try:
                     prefix = case + "_" if relative != observed else ""
                     results[str(relative)] = compare_artifact(baseline / relative, actual / observed, code, fastqc_prefix=prefix)
+                    compared.add(actual / observed)
                     if prefix:
                         results[str(relative)]["actual_artifact"] = str(observed)
-                except (BadZipFile, OSError, ValueError) as error:
+                except (BadZipFile, OSError, ValueError, csv.Error) as error:
                     results[str(relative)] = {"equivalent": False, "error": str(error)}
             only_reference = sorted(map(str, reference_files - {reference for reference, _ in pairs}))
             only_actual = sorted(map(str, actual_files - {observed for _, observed in pairs}))
             state = "PASS"
-            if only_reference or only_actual or any(not item["equivalent"] for item in results.values()):
+            if unregistered or only_reference or only_actual or any(not item["equivalent"] for item in results.values()):
                 state = "DIFFERENCE"
-            elif not results:
-                state = "MISSING" if module.required or (rna and code in {"MOD-10", "MOD-11"}) else "NOT_OBSERVED"
+            elif not primary:
+                required = module.required or (rna and code in {"MOD-10", "MOD-11"}) or (native is not None and code == "MOD-13")
+                state = "MISSING" if required else "NOT_OBSERVED"
             good &= state in {"PASS", "NOT_OBSERVED"}
             modules[code] = {"name": module.name, "state": state, "files": results,
                              "only_reference": only_reference, "only_actual": only_actual}
+            if unregistered:
+                modules[code]["unregistered_clone_tables"] = sorted(map(str, unregistered))
         if rna:
+            valid = True
             before, after = expression_coverage(baseline, case), expression_coverage(actual, case)
             observed = after["with_gene_expression"] > 0
-            good &= observed
+            expression_state = "NOT_OBSERVED" if not observed else "OBSERVED" if before == after else "DIFFERENCE"
+            good &= expression_state == "OBSERVED"
             modules["MOD-10"]["candidate_expression"] = {
-                "reference": before, "actual": after, "state": "OBSERVED" if observed else "NOT_OBSERVED",
+                "reference": before, "actual": after, "state": expression_state,
             }
             evidence_dir = actual / f"analyses/{case}/04_expression"
             if native is None:
                 evidence_dir /= "python_evidence"
-            if evidence_dir.is_dir():
+            if native is not None or evidence_dir.is_dir():
                 try:
                     expression = read_json(evidence_dir / "expression-evidence.json")
                     executed = read_json(evidence_dir / "rna-evidence.json")
@@ -458,9 +580,19 @@ def compare_runs(baseline: Path, actual: Path, manifest: Path, output: Path) -> 
                     good &= valid
                 except (KeyError, OSError, ValueError, TypeError) as error:
                     modules["MOD-10"]["variant_expression"] = {"error": str(error)}
+                    valid = False
                     good = False
+            if expression_state != "OBSERVED" or not valid:
+                modules["MOD-10"]["state"] = "REVIEW_REQUIRED"
         reports[case] = modules
+    audit = audit_native(native, manifest, compared) if native is not None else None
+    if audit and audit["errors"]:
+        good = False
+        if "manifest_sha256" in audit["errors"]:
+            for modules in reports.values():
+                modules["MOD-01"]["state"] = "DIFFERENCE"
     report = {"state": "PASS" if good else "REVIEW_REQUIRED", "baseline": str(baseline), "actual": str(actual),
+              "native_audit": audit,
               "manifest": str(manifest.resolve()), "cases": reports,
               "trace": {"missing_tasks": dict(missing_tasks), "extra_tasks": dict(extra_tasks),
                         "migration_tasks": migrated_tasks,

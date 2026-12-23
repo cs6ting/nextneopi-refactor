@@ -35,10 +35,14 @@ class Contig:
 def _words(reads, original_count, word_length, minimum_coverage):
     counts = Counter()
     support = defaultdict(set)
+    by_sequence = {}
     for index, seq in enumerate(reads):
-        words = {seq[i:i + word_length] for i in range(len(seq) - word_length + 1)}
+        words = by_sequence.get(seq)
+        if words is None:
+            words = sorted({seq[i:i + word_length] for i in range(len(seq) - word_length + 1)})
+            by_sequence[seq] = words
         weight = 1 if index < original_count else minimum_coverage
-        for word in sorted(words):
+        for word in words:
             if "N" not in word:
                 counts[word] += weight
                 support[word].add(index)
@@ -59,6 +63,35 @@ def _manta_string_hash(word: str) -> int:
         result = ((result ^ tail) * _HASH_FACTOR) & _HASH_MASK
     result = ((result ^ (result >> 47)) * _HASH_FACTOR) & _HASH_MASK
     return result ^ (result >> 47)
+
+
+def _word_hashes(words):
+    """Batch the same little-endian uint64 operations for fixed-width ASCII words."""
+    if len(words) >= 128:
+        width = len(next(iter(words)))
+        if width and all(len(word) == width and word.isascii() for word in words):
+            try:
+                import numpy as np
+            except ImportError:
+                pass
+            else:
+                data = np.frombuffer("".join(words).encode("ascii"), dtype=np.uint8).reshape(-1, width)
+                factor = np.uint64(_HASH_FACTOR)
+                seed = (0xC70F6907 ^ (width * _HASH_FACTOR)) & _HASH_MASK
+                result = np.full(len(words), seed, dtype=np.uint64)
+                end = width - width % 8
+                for start in range(0, end, 8):
+                    value = data[:, start:start + 8].view("<u8").ravel() * factor
+                    result ^= (value ^ (value >> 47)) * factor
+                    result *= factor
+                if end != width:
+                    tail = np.zeros((len(words), 8), dtype=np.uint8)
+                    tail[:, :width - end] = data[:, end:]
+                    result ^= tail.view("<u8").ravel()
+                    result *= factor
+                result = (result ^ (result >> 47)) * factor
+                return zip(words, (result ^ (result >> 47)).tolist())
+    return ((word, _manta_string_hash(word)) for word in words)
 
 
 def _bucket_iteration(words):
@@ -91,9 +124,13 @@ def _repeats(words: Counter, alphabet: str) -> set[str]:
     repeats = set()
 
     def successors(word):
-        return (word[1:] + base for base in alphabet if word[1:] + base in words)
+        stem = word[1:]
+        for base in alphabet:
+            candidate = stem + base
+            if candidate in words:
+                yield candidate
 
-    hashes = ((word, _manta_string_hash(word)) for word in words)
+    hashes = _word_hashes(words)
     # The cutoff measures a traversal-index span, so root order affects which cycles are marked.
     for root, _ in _manta_hash_order(_manta_hash_order(hashes)):
         if root in seen:

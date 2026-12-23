@@ -142,7 +142,11 @@ def calculate_csin(class_i: Path | None, class_ii: Path | None, ranks: list[floa
     def load(path, mhc_ii=False):
         if path is None:
             return pd.DataFrame()
-        data = pd.read_csv(path, sep="\t")
+        percentile = "NetMHCIIpan MT Percentile" if mhc_ii else "NetMHCpan MT Percentile"
+        columns = {"Chromosome", "Start", "Stop", "Tumor DNA VAF", "Best MT IC50 Score", "Gene Expression", percentile}
+        data = pd.read_csv(path, sep="\t", usecols=columns.__contains__, dtype={"Chromosome": str})
+        if not data.empty and (missing := columns.difference(data.columns)):
+            raise ValueError(f"{path}: missing CSiN fields {sorted(missing)}")
         if mhc_ii:
             data = data.rename(columns={"NetMHCIIpan MT Percentile": "NetMHCpan MT Percentile"})
         return data
@@ -155,9 +159,9 @@ def calculate_csin(class_i: Path | None, class_ii: Path | None, ranks: list[floa
         for rank in ranks:
             selected = qualified[qualified["NetMHCpan MT Percentile"] < rank]
             vaf = selected["Tumor DNA VAF"] / selected["Tumor DNA VAF"].mean()
-            mutation_tallies = selected.groupby(["Chromosome", "Start", "Stop"]).size()
-            load_by_start = selected.groupby("Start")["Start"].transform("count") / mutation_tallies.mean()
-            mean_product = (vaf * load_by_start).mean()
+            loci = selected.groupby(["Chromosome", "Start", "Stop"], sort=False)
+            load = loci["Start"].transform("size") / loci.size().mean()
+            mean_product = (vaf * load).mean()
             subscores.append(0.0 if math.isnan(mean_product) else math.log(mean_product) * 10)
         return sum(subscores) / len(subscores)
 
@@ -167,7 +171,7 @@ def calculate_csin(class_i: Path | None, class_ii: Path | None, ranks: list[floa
 
 
 def summarize(sample: str, tmb: Path, coding: Path, csin: Path, output: Path) -> None:
-    data = dict.fromkeys(REPORT_COLUMNS, 0)
+    data = dict.fromkeys(REPORT_COLUMNS, "NA")
     data["SampleID"] = sample
     for file, suffix, variant_field, coverage_field in (
         (tmb, "", "variants_total", "coverage_genome"),

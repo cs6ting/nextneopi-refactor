@@ -8,7 +8,7 @@ fragments or pairs, with an experimental MostDistant mode for multiple hits.
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
-from itertools import groupby, zip_longest
+from itertools import chain, groupby, zip_longest
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +32,9 @@ def _range_records(reads, bounds):
         return
     start, stop = bounds
     reads.seek(start)
+    if stop is None:
+        yield from reads.fetch(until_eof=True)
+        return
     while reads.tell() < stop:
         yield next(reads)
 
@@ -486,37 +489,53 @@ def _record_offsets(bam):
 
 
 def _original_shards(bam, records_per_shard):
-    boundaries = [(None, bam.tell())]
+    """Yield the next template boundary without asking htslib for every offset."""
     count, previous = 0, None
-    for offset, read in _record_offsets(bam):
-        name = read.query_name
-        if name != previous and count >= records_per_shard:
-            boundaries.append((name, offset))
-            count = 0
+    while True:
+        offset = bam.tell() if count >= records_per_shard else None
+        read = next(bam, None)
+        if read is None:
+            return
         count += 1
-        previous = name
-    boundaries.append((None, bam.tell()))
-    return boundaries
+        if offset is not None and read.query_name != previous:
+            yield read.query_name, offset
+            count = 1
+        if count >= records_per_shard:
+            previous = read.query_name
 
 
 def _alignment_shards(bam, boundaries):
+    """Pause at each cut so earlier shards can merge during the remaining scan."""
     strategy = _MostDistant()
-    cuts = [(bam.tell(), strategy.seed)]
-    names = iter(name for name, _ in boundaries[1:-1])
-    boundary = next(names, None)
+    boundary, original_end = next(boundaries)
     for name, records in groupby(_record_offsets(bam), key=lambda item: item[1].query_name):
         offset, read = next(records)
-        while boundary is not None and boundary <= name:
-            cuts.append((offset, strategy.seed))
-            boundary = next(names, None)
-        group = [read, *(item[1] for item in records)]
-        if len(group) > 1:
-            eligible = [item for item in group if not item.is_unmapped and not item.is_supplementary]
-            # Only multi-hit ends can advance the MostDistant stream.
-            if len({item.is_read2 for item in eligible}) < len(eligible):
-                _most_distant_hits(name, group, read.is_paired, strategy)
-    cuts.extend((bam.tell(), strategy.seed) for _ in range(len(boundaries) - len(cuts)))
-    return cuts
+        while boundary <= name:
+            yield original_end, offset, strategy.seed
+            cut = next(boundaries, None)
+            if cut is None:
+                # No later shard needs the RNG state. Its worker reads to EOF.
+                return
+            boundary, original_end = cut
+        other = next(records, None)
+        if other is None:
+            continue
+        third = next(records, None)
+        # A single alignment per end cannot consume a MostDistant tie break.
+        if third is None and read.is_read2 != other[1].is_read2:
+            continue
+        group = [read, other[1]]
+        if third is not None:
+            group.append(third[1])
+            group.extend(item[1] for item in records)
+        eligible = [item for item in group if not item.is_unmapped and not item.is_supplementary]
+        if len({item.is_read2 for item in eligible}) < len(eligible):
+            _most_distant_hits(name, group, read.is_paired, strategy)
+    # Some (or all) final shards may contain no mapped templates.
+    end = bam.tell()
+    yield original_end, end, strategy.seed
+    for _, original_end in boundaries:
+        yield original_end, end, strategy.seed
 
 
 def _merge_shard(job, originals, alignments, dictionary):
@@ -534,24 +553,32 @@ def merge_parallel_alignments(originals: Path, alignments: Path, output: Path, *
         merge_single_alignments(originals, alignments, output, most_distant=True,
                                 reference_dictionary=reference_dictionary)
         return
-    with pysam.AlignmentFile(originals, "rb", check_sq=False, threads=2) as source:
-        original_cuts = _original_shards(source, records_per_shard)
-    if len(original_cuts) == 2:
-        merge_single_alignments(originals, alignments, output, most_distant=True,
-                                reference_dictionary=reference_dictionary)
-        return
-    with pysam.AlignmentFile(alignments, "rb", check_sq=False, threads=2) as source:
-        aligned_cuts = _alignment_shards(source, original_cuts)
     merge = partial(_merge_shard, originals=originals, alignments=alignments, dictionary=reference_dictionary)
     with TemporaryDirectory(prefix=".parallel-merge-", dir=output.parent) as scratch:
         root = Path(scratch)
-        parts = [root / f"{number}.bam" for number in range(len(original_cuts) - 1)]
-        jobs = [(part, ((left[1], right[1]), (first[0], last[0])), first[1])
-                for part, left, right, first, last in zip(
-                    parts, original_cuts[:-1], original_cuts[1:], aligned_cuts[:-1], aligned_cuts[1:], strict=True)]
-        with ProcessPoolExecutor(max_workers=min(workers, len(parts)), mp_context=get_context("spawn")) as pool:
-            for _ in pool.map(merge, jobs):
-                pass
+        parts, pending = [], []
+        with (pysam.AlignmentFile(originals, "rb", check_sq=False, threads=2) as source,
+              pysam.AlignmentFile(alignments, "rb", check_sq=False, threads=2) as aligned):
+            original_start, aligned_start = source.tell(), aligned.tell()
+            boundaries = _original_shards(source, records_per_shard)
+            first_cut = next(boundaries, None)
+            if first_cut is None:
+                merge_single_alignments(originals, alignments, output, most_distant=True,
+                                        reference_dictionary=reference_dictionary)
+                return
+            seed = _MostDistant().seed
+            cuts = _alignment_shards(aligned, chain((first_cut,), boundaries))
+            with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+                for original_end, aligned_end, next_seed in chain(cuts, ((None, None, None),)):
+                    part = root / f"{len(parts)}.bam"
+                    parts.append(part)
+                    ranges = (original_start, original_end), (aligned_start, aligned_end)
+                    pending.append(pool.submit(merge, (part, ranges, seed)))
+                    original_start, aligned_start, seed = original_end, aligned_end, next_seed
+                    if len(pending) >= 2 * workers:
+                        pending.pop(0).result()
+                for task in pending:
+                    task.result()
         staged = root / "merged.bam"
         pysam.samtools.cat("--no-PG", "-o", str(staged), *map(str, parts), catch_stdout=False)
         staged.replace(output)

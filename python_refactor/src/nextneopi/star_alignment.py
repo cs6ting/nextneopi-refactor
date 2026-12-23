@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from functools import cache, cached_property, lru_cache, partial
 from gc import collect
 from heapq import heapify, heappop, heappush
-from itertools import combinations, groupby, islice, pairwise, product
+from itertools import combinations, groupby, islice, pairwise, product, takewhile
 import json
 from math import ceil, log2
 from mmap import ACCESS_READ, mmap
@@ -20,10 +20,13 @@ from pysam import AlignedSegment, AlignmentFile, FastxFile, qualitystring_to_arr
 
 from .star_chimeric import (
     ChimeraScoring, _alignment_row, _legacy_join_has_exon_overhang, _raw_chimeric_bounds, _trim_legacy_window_chimera,
-    _write_exact_paired_legacy_chimera,
+    _REVERSE as _RC, _failed_qc, _search_bases, _write_exact_paired_legacy_chimera,
     alignment_edit_distance, fallback_records,
 )
 from .star_junction_index import _MOTIF
+from .star_paired import write_paired_windows
+from .star_seed_search import longest_interval
+from .star_stitch import _PAIRED_QUERY_MAX, stitch_windows
 
 try:
     import numpy as np
@@ -54,7 +57,6 @@ except ImportError:
 _ENCODE = bytes.maketrans(b"ACGTacgt", bytes((*range(4), *range(4))))
 _COMPLEMENT = bytes.maketrans(bytes(range(4)), bytes(reversed(range(4))))
 _REVERSE_BASES = bytes.maketrans(b"ACGTNacgtn", b"TGCANtgcan")
-_RC = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 _BASES = b"ACGTacgt"
 _BASES_WITH_UNKNOWN = _BASES + b"Nn"
 _BASE_CODE = {base: number % 4 for number, base in enumerate(_BASES)}
@@ -69,6 +71,8 @@ _WINDOW_ANCHOR_BINS = 9
 _WINDOW_FLANK_BINS = 4
 _WINDOW_ANCHOR_LIMIT = 50
 _WINDOW_SEED_LIMIT = 50
+_WINDOWS_PER_READ = 10_000
+_SEEDS_PER_READ = 1_000
 _MAX_SHARED_INSERTION = 12
 _EXPRESSION_STITCH_MISMATCHES = (0, -1, 0, 0)
 _CHIMERIC_STITCH_MISMATCHES = (5, -1, 5, 5)
@@ -295,18 +299,87 @@ class _AcceptorWindow:
     hits: tuple[int, ...]
 
 
+def _compare_seed(index, suffixes, query, size, rank, strand, known):
+    """Scalar equivalent of the packed reader's suffix comparison."""
+    subject = index._suffix_sequence(rank, size)
+    for i in range(known, size):
+        if subject[i] != query[i]:
+            return (-1 if subject[i] < query[i] else 1), i
+    return 0, size
+
+
+class _SeedWindowBins(defaultdict):
+    """Only live window IDs are exposed to downstream transcript searches."""
+    overflow_bins = frozenset()
+
+
+_INDEX_KEYS = frozenset("""
+versionGenome genomeFastaFiles genomeSAindexNbases genomeChrBinNbits genomeSAsparseD
+sjdbOverhang sjdbFileChrStartEnd sjdbGTFfile sjdbGTFchrPrefix sjdbGTFfeatureExon
+sjdbGTFtagExonParentTranscript sjdbGTFtagExonParentGene sjdbInsertSave genomeFileSizes
+""".split())
+
+
+def _index_parameters(directory: Path, genome_size: int, sa_size: int):
+    """Read the level-3 metadata produced by genomeParametersWrite.cpp."""
+    settings = {}
+    for row in (directory / "genomeParameters.txt").read_text().splitlines():
+        fields = row.split()
+        if fields[:2] == ["###", "GstrandBit"] and len(fields) >= 3:
+            settings["GstrandBit"] = fields[2]
+        if not fields or fields[0].startswith(("#", "//")):
+            continue
+        key = fields[0]
+        if key not in _INDEX_KEYS:
+            raise ValueError(f"Unsupported STAR 2.7.1a index parameter {key}")
+        if len(fields) < 2:
+            raise ValueError(f"Missing STAR index parameter value for {key}")
+        if key in settings:
+            raise ValueError(f"Duplicate STAR index parameter {key}")
+        settings[key] = fields[1]
+        if key == "genomeFileSizes":
+            for value, size in zip(fields[1:3], (genome_size, sa_size)):
+                if int(value) > 0 and int(value) != size:
+                    raise ValueError("STAR genomeFileSizes differs from the mapped index files")
+    if settings.get("versionGenome") != "2.7.1a":
+        raise ValueError("STAR versionGenome 2.7.1a required")
+    strand_bit = int(settings.get("GstrandBit", 0)) or max(32, genome_size.bit_length())
+    return settings, strand_bit
+
+
+def star_sort_limit(directory: Path) -> int:
+    """Default limitBAMsortRAM without opening the index in the parent process."""
+    genome_size = (directory / "Genome").stat().st_size
+    sa_size = (directory / "SA").stat().st_size
+    _, strand_bit = _index_parameters(directory, genome_size, sa_size)
+    with (directory / "SAindex").open("rb") as stream:
+        width, = unpack_from("<Q", stream.read(8))
+        if not 1 <= width <= 16:
+            raise ValueError(f"Unsupported STAR suffix prefix width: {width}")
+        stream.seek(8 * (width + 1))
+        prefixes, = unpack_from("<Q", stream.read(8))
+    suffixes = sa_size * 8 // (strand_bit + 1)
+    if min(prefixes, suffixes) < 1:
+        raise ValueError("Empty STAR suffix or prefix index")
+    # PackedArray::defineBits counts the full final 64-bit load.
+    return (genome_size + (suffixes - 1) * (strand_bit + 1) // 8 + 8
+            + (prefixes - 1) * (strand_bit + 3) // 8 + 8)
+
+
 class StarSuffixIndex:
     def __init__(self, directory: Path, genome, suffixes, prefixes):
-        self.names = tuple((directory / "chrName.txt").read_text().splitlines())
-        self.lengths = tuple(map(int, (directory / "chrLength.txt").read_text().splitlines()))
-        self.chromosome_offsets = tuple(map(int, (directory / "chrStart.txt").read_text().splitlines()))
+        self.names = tuple(takewhile(bool, (directory / "chrName.txt").read_text().splitlines()))
+        self.lengths = tuple(map(int, (directory / "chrLength.txt").read_text().split()))
+        self.chromosome_offsets = tuple(map(int, (directory / "chrStart.txt").read_text().split()))
         if (not self.names or len(self.names) != len(self.lengths)
                 or len(self.chromosome_offsets) != len(self.names) + 1
                 or self.chromosome_offsets[0] or self.chromosome_offsets[-1] > len(genome)):
             raise ValueError("Invalid STAR genome coordinates")
-        parameters = (directory / "genomeParameters.txt").read_text().splitlines()
-        self.strand_bit = next((int(row.split()[2]) for row in parameters if row.startswith("### GstrandBit ")),
-                               max(32, len(genome).bit_length()))
+        settings, self.strand_bit = _index_parameters(directory, len(genome), len(suffixes))
+        self.sparse = int(settings.get("genomeSAsparseD", 1))
+        self.window_bits = min(_WINDOW_BITS, int(settings.get("genomeChrBinNbits", 18)))
+        if self.sparse < 1 or self.window_bits < 0:
+            raise ValueError("Invalid STAR genome sampling or chromosome bin size")
         self.strand_flag = 1 << self.strand_bit
         self.genome = genome
         self.suffixes = _PackedArray(suffixes, self.strand_bit + 1)
@@ -323,12 +396,18 @@ class StarSuffixIndex:
         self.alignment_windows = lru_cache(maxsize=4)(self.alignment_windows)
         self._cached_window_transcripts = lru_cache(maxsize=8)(partial(_build_legacy_window_transcripts, self))
         self.prefixes = _PackedArray(prefixes, self.strand_bit + 3, offset=8 * (prefix_width + 2))
+        if self.prefix_offsets[-1] > self.prefixes.size:
+            raise ValueError("Truncated STAR SAindex")
         self.prefix_width = prefix_width
         self.suffix_mask = (self.strand_flag << 1) - 1
+        self.ambiguous_prefix = self.strand_flag << 1
         self.absent_prefix = self.strand_flag << 2
         self.overhang = 0
         self.junctions = ()
         self.junction_strands = {}
+        self.junction_motifs = {}
+        self.junction_repeats = {}
+        self.junction_left_edges = {}
         self._donor_graph = None
         self._splice_arrays = None
         if self.chromosome_offsets[-1] < len(genome):
@@ -336,11 +415,18 @@ class StarSuffixIndex:
                 count, self.overhang = map(int, table.readline().split())
                 # STAR stores noncanonical indices at the left edge of the equivalent repeat.
                 annotated = []
-                for begin, end, motif, left, _, strand in (map(int, row.split()) for row in table):
+                for begin, end, motif, left, right, strand in (map(int, row.split()) for row in table if row.strip()):
+                    # Genome::genomeLoad stores these four fields in uint8 arrays.
+                    motif, left, right, strand = (x & 0xff for x in (motif, left, right, strand))
                     offset = left if not motif else 0
                     coordinates = begin + offset, end + 1 + offset
                     annotated.append(coordinates)
                     self.junction_strands[coordinates] = strand
+                    self.junction_motifs[coordinates] = motif
+                    if left or right:
+                        self.junction_repeats[coordinates] = left, right
+                        if not motif and left:
+                            self.junction_left_edges[begin, end + 1] = coordinates
                 self.junctions = tuple(annotated)
             if len(self.junctions) != count or len(genome) - self.chromosome_offsets[-1] != count * self.junction_length:
                 raise ValueError("Inconsistent STAR splice-junction index")
@@ -429,7 +515,7 @@ class StarSuffixIndex:
                 return False
         return True
 
-    def _prefix_range(self, query: bytes) -> tuple[int, int]:
+    def _prefix_flags(self, query: bytes) -> tuple[int, int, bool]:
         width = min(len(query), self.prefix_width)
         rank = 0
         for base in query[:width]:
@@ -437,10 +523,14 @@ class StarSuffixIndex:
         rank += self.prefix_offsets[width - 1]
         low = self.prefixes[rank]
         if low & self.absent_prefix:
-            return 0, 0
+            return 0, 0, False
         high = (self.prefixes[rank + 1] & self.suffix_mask
                 if rank + 1 < self.prefix_offsets[width] else self.suffixes.size)
-        return low & self.suffix_mask, high
+        return low & self.suffix_mask, high, bool(low & self.ambiguous_prefix)
+
+    def _prefix_range(self, query: bytes) -> tuple[int, int]:
+        first, last, _ = self._prefix_flags(query)
+        return first, last
 
     def _suffix_sequence(self, index: int, width: int) -> bytes:
         packed = self.suffixes[index]
@@ -492,39 +582,32 @@ class StarSuffixIndex:
         if self._index_arrays is not None:
             return _array_longest_prefix(*self._index_arrays, np.frombuffer(query, dtype=np.uint8),
                                          self.strand_bit, self.suffixes.size)
-        first = last = 0
         width = min(self.prefix_width, len(query))
         while width > 0:
-            first, last = self._prefix_range(query[:width])
+            first, last, marked = self._prefix_flags(query[:width])
             if first < last:
-                break
+                if not marked and width < self.prefix_width:
+                    return width, first, last
+                if not marked and first + 1 == last:
+                    _, size = _compare_seed(self, self.suffixes, query, len(query), first, self.strand_bit, width)
+                    return size, first, last
+                return longest_interval(_compare_seed, self, self.suffixes, query, self.strand_bit,
+                                        first, last, 0 if marked else width)
             width -= 1
-        if not width:
-            return 0, 0, 0
-        pivot = self._lower_suffix(query, first, last)
-        best = width
-        for rank in (pivot - 1, pivot):
-            if first <= rank < last:
-                suffix = self._suffix_sequence(rank, len(query))
-                for i in range(best, len(query)):
-                    if query[i] != suffix[i]:
-                        break
-                else:
-                    i = len(query)
-                if suffix[:i] == query[:i]:
-                    best = max(best, i)
-        first, last = self.suffix_range(read[:best])
-        return best, first, last
+        return 0, 0, 0
 
     def seed_pieces(self, reads: tuple[bytes, bytes]) -> tuple[StarSeed, ...]:
         """Reproduce the ordinary short-read prefix/suffix seed search in read order."""
         combined = reads[0] + b"N" + reads[1].translate(_REVERSE_BASES)[::-1]
         pieces = {}
+        sparse = getattr(self, "sparse", 1)
         if self._index_arrays is not None:
             encoded = np.frombuffer(combined.translate(_ENCODE_UNKNOWN), dtype=np.uint8)
-            events = _array_seed_events(*self._index_arrays, encoded, self.strand_bit, self.suffixes.size)
+            events = _array_seed_events(*self._index_arrays, encoded, self.strand_bit, self.suffixes.size, sparse)
             for start, size, first, last, backwards in events:
                 pieces.setdefault((start, size), StarSeed(start, size, first, last, bool(backwards)))
+                if len(pieces) > _SEEDS_PER_READ:
+                    raise ValueError("STAR seedPerReadNmax exceeded by distinct seed pieces")
             return tuple(pieces[key] for key in sorted(pieces, key=lambda x: (x[0], -x[1])))
         for match_number, match in enumerate(_SEED_RUN.finditer(combined)):
             if match_number == 10:
@@ -540,16 +623,20 @@ class StarSuffixIndex:
                         continue
                     position = start * stride
                     while position + 5 < len(query):
-                        size, first, last = self.longest_seed(query[position:])
-                        if not size:
-                            position += 1
-                            continue
-                        original = match.end() - position - size if backwards else match.start() + position
-                        if last - first <= 10000:
+                        offsets = [(distance, *self.longest_seed(query[position + distance:]))
+                                   for distance in range(min(sparse, len(query) - position))]
+                        best = max(distance + size for distance, size, _, _ in offsets)
+                        for distance, size, first, last in offsets:
+                            if not size or distance + size != best or last - first > 10_000:
+                                continue
+                            original = (match.end() - position - best if backwards
+                                        else match.start() + position + distance)
                             pieces.setdefault((original, size), StarSeed(original, size, first, last, bool(backwards)))
-                        if not backwards and not position and original + size == len(segment):
+                            if len(pieces) > _SEEDS_PER_READ:
+                                raise ValueError("STAR seedPerReadNmax exceeded by distinct seed pieces")
+                        if not backwards and not position and match.start() + best == len(segment):
                             forward_complete = True
-                        position += size
+                        position += max(1, best)
         return tuple(pieces[key] for key in sorted(pieces, key=lambda x: (x[0], -x[1])))
 
     def indel_anchors(self, reads: tuple[bytes, bytes], *, acceptor_anchors=None):
@@ -576,54 +663,82 @@ class StarSuffixIndex:
 
     def alignment_windows(self, reads: tuple[bytes, bytes]):
         """Return STAR's seed-window creation order for short paired reads."""
-        occupied = defaultdict(dict)
+        occupied = _SeedWindowBins(dict)
         windows = {}
         next_id = 0
+        bits = getattr(self, "window_bits", _WINDOW_BITS)
+        overflow = _WINDOWS_PER_READ - 1
         for seed in self.seed_pieces(reads):
             if seed.last - seed.first > _WINDOW_ANCHOR_LIMIT:
                 continue
-            for rank in range(seed.first, seed.last):
-                placement = self._placement(self.suffixes[rank], seed.length, minimum_overhang=1)
-                if placement is None:
-                    continue
-                strand = placement.reverse != seed.backwards
-                key = placement.contig, strand
+            for contig, strand, blocks in _seed_window_hits(self, seed):
+                key = contig, strand
                 bins = occupied[key]
-                for start, _ in placement.blocks:
-                    center = start >> _WINDOW_BITS
+                for start, _ in blocks:
+                    center = start >> bits
                     if center in bins:
                         continue
-                    left = next((bins[center - j] for j in range(1, _WINDOW_ANCHOR_BINS + 1)
-                                 if center - j in bins), None)
-                    right = next((bins[center + j] for j in range(1, _WINDOW_ANCHOR_BINS + 1)
-                                  if center + j in bins), None)
+                    near_left = next((center - j for j in range(1, _WINDOW_ANCHOR_BINS + 1)
+                                      if center - j in bins), None)
+                    near_right = next((center + j for j in range(1, _WINDOW_ANCHOR_BINS + 1)
+                                       if center + j in bins), None)
+                    left, right = bins.get(near_left), bins.get(near_right)
                     if left is None and right is None:
-                        current = next_id
+                        # Write WC and the bin before testing capacity. Each
+                        # overflow overwrites the same WC slot, leaving older
+                        # occupied bins pointing at that shared slot.
+                        windows[next_id] = key, center, center
+                        bins[center] = next_id
+                        if next_id == overflow:
+                            break
                         next_id += 1
-                        low = high = center
-                    else:
-                        current = left if left is not None else right
-                        low = windows[left][1] if left is not None else center
-                        high = windows[right][2] if right is not None else center
-                        if left is not None and right is not None:
-                            windows.pop(right)
-                    windows[current] = key, low, high
-                    for position in range(low, high + 1):
+                        continue
+                    current = left if left is not None else right
+                    low = windows[left][1] if left is not None else center
+                    high = near_right if right is not None else center
+                    if right is not None:
+                        # The right boundary is the end of this occupied run,
+                        # even when WC now refers to a later overflowing bin.
+                        while bins.get(high + 1) == right:
+                            high += 1
+                    # A stale WC start is metadata only. The bins that change
+                    # begin immediately after the observed left neighbor.
+                    begin = near_left + 1 if left is not None else center
+                    for position in range(begin, high + 1):
                         bins[position] = current
+                    windows[current] = windows[current][0], low, high
+                    if left is not None and right is not None:
+                        windows[right] = windows[right][0], 1, 0
+                else:
+                    continue
+                # Stop this seed's suffix scan (including an acceptor after
+                # an overflowing donor). Later seeds may extend older windows.
+                break
         for rank, (key, low, high) in sorted(windows.items()):
+            if rank == overflow or low > high:
+                continue
             bins = occupied[key]
-            end = (self.lengths[key[0]] - 1) >> _WINDOW_BITS
+            end = (self.lengths[key[0]] - 1) >> bits
             for position in range(max(0, low - _WINDOW_FLANK_BINS), low):
                 bins[position] = rank
             for position in range(high + 1, min(end, high + _WINDOW_FLANK_BINS) + 1):
                 bins[position] = rank
+        if overflow in windows:
+            # createExtendWindowsWithAlign reduces nW, but does not clear
+            # winBin. Keep only the spill bins still present after merges and
+            # flank expansion. They receive seeds but have no recursive window.
+            occupied.overflow_bins = frozenset(
+                (key, position) for key, bins in occupied.items()
+                for position, rank in bins.items() if rank == overflow)
+            for key, position in occupied.overflow_bins:
+                del occupied[key][position]
         return occupied
 
     def _placement(self, packed: int, width: int, *,
                    minimum_overhang: int = _ANNOTATED_OVERHANG_MIN) -> StarPlacement | None:
         reverse = bool(packed & self.strand_flag)
         start = len(self.genome) - (packed & (self.strand_flag - 1)) - width if reverse else packed
-        if start < 0:
+        if start < 0 or start + width > len(self.genome):
             return None
         if start >= self.chromosome_offsets[-1]:
             row, relative = divmod(start - self.chromosome_offsets[-1], self.junction_length)
@@ -927,10 +1042,11 @@ class StarSuffixIndex:
             minimum_seed=minimum_seed, near=mate.start)
 
     def retained_insertion_placements(self, read, seeds, contig, reverse, maximum, max_mismatches, *,
-                                      minimum_seed=14, near=None, allow_both_clips=False):
-        if read.translate(None, _BASES):
+                                      minimum_seed=14, near=None, allow_both_clips=False, allow_unknown=False):
+        if read.translate(None, _BASES_WITH_UNKNOWN if allow_unknown else _BASES):
             return set()
-        query = (read.translate(_REVERSE_BASES)[::-1] if reverse else read).translate(_ENCODE)
+        encoding = _ENCODE_UNKNOWN if allow_unknown else _ENCODE
+        query = (read.translate(_REVERSE_BASES)[::-1] if reverse else read).translate(encoding)
         origin = self.chromosome_offsets[contig]
         contig_size = self.lengths[contig]
         diagonals = defaultdict(list)
@@ -1627,8 +1743,12 @@ def _rank_large_pairs(index, reads, first, second, ambiguous_bases, max_mismatch
 
     rows = [(key[0], pair, original_order(pair[2], first), original_order(pair[3], second))
             for key, (pair, _) in alternatives.items()]
-    rows.sort(key=lambda item: (item[0], -item[1][0], item[1][1], item[1][2].blocks, item[1][3].blocks, item[2], item[3]))
-    ordered = [pair for _, pair, _, _ in rows]
+    rows.sort(key=lambda item: (item[0], item[2], item[3]))
+    # Heap traversal changes only candidate discovery. Apply the same
+    # retained-seed tie order as the small Cartesian product path.
+    ordered = []
+    for rank, group in groupby(rows, key=lambda item: item[0]):
+        ordered.extend(_order_window_pairs(index, reads, rank, (item[1] for item in group)))
     primary = min(range(len(ordered)), key=lambda i: (-ordered[i][0], ordered[i][1]))
     return ordered, primary
 
@@ -1691,34 +1811,43 @@ def _order_by_retained_anchors(reads, pairs, pieces):
 
 def _last_full_linear_visit(index, reads, pair, pieces):
     """Return the final seed visit able to recreate a full ungapped pair."""
-    visits = []
+    latest = []
+    anchored = []
     for side, hit in enumerate(pair[2:]):
         read = reads[side]
         offset = len(reads[1 - side]) + 1 if hit.reverse else 0
+        subject = None
+        last = last_anchor = None
         for position in range(len(pieces) - 1, -1, -1):
             query_start, genomic_start, width, arm, junction, anchor = pieces[position]
             query_start -= offset
-            if (arm == side and genomic_start - query_start == hit.start
-                    and 0 <= query_start <= len(read) - width):
+            if (arm != side or junction is not None or genomic_start - query_start != hit.start
+                    or not 0 <= query_start <= len(read) - width or (last is not None and not anchor)):
+                continue
+            if subject is None:
+                query = (read.translate(_REVERSE_BASES)[::-1] if hit.reverse else read).translate(_ENCODE_UNKNOWN)
+                start = index.chromosome_offsets[hit.contig] + hit.start
+                subject = index.genome[start:start + len(read)]
+            stop = query_start + width
+            left_width, left_edits = _extend_seed_end(query[:query_start][::-1], subject[:query_start][::-1],
+                                                      hit.mismatches)
+            right_width, right_edits = _extend_seed_end(query[stop:], subject[stop:], hit.mismatches)
+            if (left_width != query_start or right_width != len(read) - stop
+                    or left_edits + right_edits != hit.mismatches):
+                continue
+            if last is None:
+                last = position
+            if anchor:
+                last_anchor = position
                 break
-        else:
+        if last is None:
             return None
-        if junction is not None:
-            return None
-        stop = query_start + width
-        query = (read.translate(_REVERSE_BASES)[::-1] if hit.reverse else read).translate(_ENCODE_UNKNOWN)
-        start = index.chromosome_offsets[hit.contig] + hit.start
-        subject = index.genome[start:start + len(read)]
-        left_width, left_edits = _extend_seed_end(query[:query_start][::-1], subject[:query_start][::-1],
-                                                  hit.mismatches)
-        right_width, right_edits = _extend_seed_end(query[stop:], subject[stop:], hit.mismatches)
-        if (left_width != query_start or right_width != len(read) - stop
-                or left_edits + right_edits != hit.mismatches):
-            return None
-        visits.append((position, anchor))
-    if not any(anchor for _, anchor in visits):
-        return None
-    return tuple(sorted(position for position, _ in visits))
+        latest.append(last)
+        anchored.append(last_anchor)
+    # A pair needs one anchor. Either arm can supply it, even when a later
+    # non-anchor on that arm reaches the same diagonal.
+    return max((tuple(sorted((anchor, latest[1 - side]))) for side, anchor in enumerate(anchored)
+                if anchor is not None), default=None)
 
 
 def _order_window_pairs(index, reads, window, alternatives):
@@ -2791,9 +2920,28 @@ def _ordered_bridge_allows(index, sequence, pair, maximum, windows, pieces):
     return right_edits + reverse.mismatches + left_edits <= maximum
 
 
+def _seed_window_hits(index, seed):
+    """Project a seed's original suffix interval without sorting or deduplication."""
+    arrays = getattr(index, "_index_arrays", None)
+    if arrays is not None and seed.last - seed.first >= 4:
+        projected = _array_project_exact_hits(
+            arrays[1], len(index.genome), index.strand_bit, seed.first, seed.last, seed.length,
+            *index._placement_arrays, index.overhang, index.junction_length, 1)
+        for contig, first, last, second, stop, reverse in projected.tolist():
+            blocks = ((first, last), (second, stop)) if second >= 0 else ((first, last),)
+            yield contig, bool(reverse) != seed.backwards, blocks
+        return
+    for rank in range(seed.first, seed.last):
+        hit = index._placement(index.suffixes[rank], seed.length, minimum_overhang=1)
+        if hit is not None:
+            yield hit.contig, hit.reverse != seed.backwards, hit.blocks
+
+
 def _store_seed_in_window(pieces, minimum, piece, limit=_WINDOW_SEED_LIMIT):
     """Retain source-ordered seed pieces, with anchors protected at the window cap."""
     read_start, genomic_start, length, side, junction, anchor = piece
+    if not anchor and length < minimum:
+        return minimum
     for i, previous in enumerate(pieces):
         old_read, old_genomic, old_length, old_side, old_junction, _ = previous
         if (side == old_side and junction == old_junction
@@ -2855,30 +3003,48 @@ def _build_rescue_seed_windows(index, sequence):
     """Reject a read if distributing seeds exceeds an all-anchor window's capacity."""
     seeds = index.seed_pieces(sequence)
     windows = index.alignment_windows(sequence)
+    if not windows:
+        return windows, {}
     pieces = defaultdict(list)
     minimum = defaultdict(int)
+    # STAR's last allocated slot is outside the nW initialization loop on
+    # overflow. Start its scratch list empty per molecule, never with stale
+    # memory from a previous read or with data in the cached window map.
+    overflow_bins = getattr(windows, "overflow_bins", ())
+    overflow_pieces = []
+    overflow_minimum = 0
     total = sum(map(len, sequence)) + 1
     split = len(sequence[0]) + 1
+    bits = getattr(index, "window_bits", _WINDOW_BITS)
     for seed in seeds:
         anchor = seed.last - seed.first <= _WINDOW_ANCHOR_LIMIT
         side = int(seed.start >= split)
-        for rank in range(seed.first, seed.last):
-            hit = index._placement(index.suffixes[rank], seed.length, minimum_overhang=1)
-            if hit is None:
+        for contig, reverse, blocks in _seed_window_hits(index, seed):
+            key = contig, reverse
+            window_bins = windows.get(key)
+            if not window_bins and not overflow_bins:
                 continue
-            reverse = hit.reverse != seed.backwards
-            window_bins = windows.get((hit.contig, reverse), {})
             read_start = total - seed.start - seed.length if reverse else seed.start
-            junction = (hit.blocks[0][1], hit.blocks[1][0]) if len(hit.blocks) == 2 else None
-            for start, stop in hit.blocks:
+            junction = (blocks[0][1], blocks[1][0]) if len(blocks) == 2 else None
+            for start, stop in blocks:
                 length = stop - start
-                window = window_bins.get(start >> _WINDOW_BITS)
-                if window is not None and (anchor or length >= minimum[window]):
+                position = start >> bits
+                window = window_bins.get(position) if window_bins else None
+                if window is not None:
                     threshold = _store_seed_in_window(pieces[window], minimum[window],
                                                       (read_start, start, length, side, junction, anchor))
                     if threshold is None:
                         return windows, None
                     minimum[window] = threshold
+                elif overflow_bins and (key, position) in overflow_bins:
+                    # All such bins, even on different chromosomes or strands,
+                    # share one WA slot. Compare diagonals in genome coordinates.
+                    origin = index.chromosome_offsets[contig]
+                    sj = None if junction is None else (origin + junction[0], origin + junction[1])
+                    overflow_minimum = _store_seed_in_window(
+                        overflow_pieces, overflow_minimum, (read_start, origin + start, length, side, sj, anchor))
+                    if overflow_minimum is None:
+                        return windows, None
                 read_start += length
     return windows, {rank: tuple(seeds) for rank, seeds in pieces.items()}
 
@@ -3236,7 +3402,34 @@ def _rescue_expression_shared_insertion(index, reads, maximum_gap, maximum_edits
     return selected, 0
 
 
-def _shared_insertion_pairs(index, reads, contexts, pieces, maximum_gap, maximum_edits):
+def _competing_ambiguous_shared_insertion(index, reads, pair, maximum_gap, maximum_edits):
+    """Recover a short insertion supported on both clipped ends despite uncalled outer bases."""
+    score, _, *previous = pair
+    # Two single-base insertions cost at least 10 combined aligned bases
+    # and gap points, without charging for the genomic span or uncalled bases.
+    if sum(map(len, reads)) - 10 <= score + 1 or any(
+            len(hit.blocks) != 1 or hit.gap_cost or bool(hit.clip_left) == bool(hit.clip_right) for hit in previous):
+        return []
+    windows, pieces = _rescue_seed_windows(index, reads)
+    if not pieces:
+        return []
+    first, second = previous
+    strand = first.reverse
+    bins = windows.get((first.contig, strand), {})
+    rank = bins.get(first.start >> _WINDOW_BITS)
+    if rank is None or rank != bins.get(second.start >> _WINDOW_BITS):
+        return []
+    choices = _shared_insertion_pairs(index, reads, {rank: (first.contig, strand)}, {rank: pieces.get(rank, ())},
+                                      maximum_gap, maximum_edits, allow_unknown=True)
+    if not choices or choices[0][0] <= score + 1:
+        return []
+    for old, new in zip(previous, choices[0][2:], strict=True):
+        if (old.clip_left and old.end != new.end) or (old.clip_right and old.start != new.start):
+            return []
+    return choices
+
+
+def _shared_insertion_pairs(index, reads, contexts, pieces, maximum_gap, maximum_edits, *, allow_unknown=False):
     pairs = {}
     minimum = int(0.66 * sum(map(len, reads)))
     for rank, window in pieces.items():
@@ -3253,13 +3446,18 @@ def _shared_insertion_pairs(index, reads, contexts, pieces, maximum_gap, maximum
                    for values in diagonals):
             continue
         left, right = (_insertion_alleles_in_window(index, reads[side], contig, strand != bool(side),
-                                                    anchors[side], anchors[1 - side], maximum_gap, maximum_edits)
+                                                    anchors[side], anchors[1 - side], maximum_gap, maximum_edits,
+                                                    allow_unknown=allow_unknown)
                        for side in (0, 1))
         for allele in left.keys() & right.keys():
             for score, span, first, second in paired_candidates(left[allele], right[allele],
                                                                 max_mismatches=maximum_edits, index=index):
                 matches = sum(width for hit in (first, second) for op, width in hit.cigar if op == 0)
                 matches -= first.mismatches + second.mismatches
+                if allow_unknown:
+                    neutral = sum(_neutral_query_bases(read, hit) + _neutral_reference_bases(index, read, hit)
+                                  for read, hit in zip(reads, (first, second), strict=True))
+                    score -= neutral
                 if min(matches, score) >= minimum:
                     pairs[first, second] = score, span, first, second
     if not pairs:
@@ -3270,11 +3468,13 @@ def _shared_insertion_pairs(index, reads, contexts, pieces, maximum_gap, maximum
     return ranked[:1]
 
 
-def _insertion_alleles_in_window(index, read, contig, reverse, seeds, other_seeds, maximum_gap, maximum_edits):
-    _, start, width = max(other_seeds, key=lambda seed: seed[2])
-    mate_seed = StarPlacement(contig, ((start, start + width),), not reverse)
-    hits = index.anchored_insertion_placements(read, {(contig, reverse): seeds}, mate_seed, maximum_gap, maximum_edits)
-    oriented = (read.translate(_REVERSE_BASES)[::-1] if reverse else read).translate(_ENCODE)
+def _insertion_alleles_in_window(index, read, contig, reverse, seeds, other_seeds, maximum_gap, maximum_edits,
+                                *, allow_unknown=False):
+    _, start, _ = max(other_seeds, key=lambda seed: seed[2])
+    hits = index.retained_insertion_placements(read, seeds, contig, reverse, maximum_gap, maximum_edits,
+                                               near=start, allow_unknown=allow_unknown)
+    encoding = _ENCODE_UNKNOWN if allow_unknown else _ENCODE
+    oriented = (read.translate(_REVERSE_BASES)[::-1] if reverse else read).translate(encoding)
     origin = index.chromosome_offsets[contig]
     by_allele = defaultdict(list)
     for hit in hits:
@@ -3282,6 +3482,8 @@ def _insertion_alleles_in_window(index, read, contig, reverse, seeds, other_seed
             continue
         (_, cut), (_, length), _ = hit.cigar
         bases = oriented[cut:cut + length]
+        if 4 in bases:
+            continue
         position = hit.start + cut
         # Normalize equivalent placements within repeated bases for the mate check.
         # Keep the seed-supported CIGAR when writing the alignment.
@@ -3626,6 +3828,68 @@ def _prefer_retained_shared_deletion(index, reads, pair, side, maximum_gap, maxi
     if not choices or choices[0][0] <= pair[0] + 1 or (len(choices) > 1 and choices[0][0] <= choices[1][0] + 1):
         return pair
     return choices[0]
+
+
+def _competing_exact_expression_deletion(index, reads, pair, maximum_gap, maximum_edits):
+    """Verify a short retained deletion before discarding it in favor of a linear pair."""
+    score, span, *hits = pair
+    if any(hit.cigar != ((0, len(read)),) for hit, read in zip(hits, reads, strict=True)):
+        return ()
+    mismatched = [side for side, hit in enumerate(hits) if hit.mismatches]
+    if len(mismatched) != 1:
+        return ()
+    side, = mismatched
+    hit, mate = hits[side], hits[1 - side]
+    # A same-start deletion cannot shrink the pair's span. Its best score
+    # replaces the mismatches with a deletion open plus per-base penalty.
+    upper = len(reads[0]) + len(reads[1]) + _genomic_span_penalty(span)
+    if upper - (2 + 2) <= score + 1:
+        return ()
+
+    windows, retained = _rescue_seed_windows(index, reads)
+    if not retained:
+        return ()
+    bins = windows.get((hit.contig, hit.reverse != bool(side)), {})
+    rank = bins.get(hit.start >> _WINDOW_BITS)
+    if rank is None or rank != bins.get(mate.start >> _WINDOW_BITS):
+        return ()
+    offset = len(reads[1 - side]) + 1 if hit.reverse else 0
+    prefix = []
+    shifted = defaultdict(list)
+    for query, position, width, arm, junction, anchor in retained[rank]:
+        if arm != side or junction is not None:
+            continue
+        query -= offset
+        deletion = position - query - hit.start
+        if anchor and not deletion:
+            prefix.append(query)
+        if 0 < deletion <= maximum_gap and upper - (2 + 2 * deletion) > score + 1:
+            shifted[deletion].append(query + width)
+    if not prefix or not shifted:
+        return ()
+
+    query = (reads[side].translate(_REVERSE_BASES)[::-1] if hit.reverse else reads[side]).translate(_ENCODE)
+    origin = index.chromosome_offsets[hit.contig]
+    choices = set()
+    for deletion, suffixes in shifted.items():
+        end = hit.end + deletion
+        if end > index.lengths[hit.contig]:
+            continue
+        target = index.genome[origin + hit.start:origin + end]
+        if _SPACER in target or (cigar := _one_gap(query, target)) is None:
+            continue
+        cut = cigar[0][1]
+        # Repeat-equivalent cuts can be left of the leading seed's end.
+        # A retained exact piece must still support each side of the cut.
+        if min(prefix) >= cut or max(suffixes) <= cut:
+            continue
+        candidate = replace(hit, blocks=((hit.start, end),), mismatches=0,
+                            gap_cost=2 + 3 * deletion, gap_cigar=cigar)
+        left, right = ((mate,), (candidate,)) if side else ((candidate,), (mate,))
+        for choice in paired_candidates(left, right, max_mismatches=maximum_edits, index=index):
+            if choice[0] > score + 1:
+                choices.add(candidate)
+    return (side, choices) if choices else ()
 
 
 def _prefer_supported_deleted_pair(index, sequence, pair, max_gap, max_edits, clip_limit):
@@ -5117,32 +5381,30 @@ def _filter_expression_rescue(index, sequence, first, second, ambiguous, multima
     return [], 0
 
 
-def _mapped_mate_records(index, header, name, reads, sequence, placements, multimapping):
-    """Emit mapped ends that meet the default STAR score and match filters."""
-    minimum = int(0.66 * sum(map(len, sequence)))
+def _mapped_mate_records(index, header, name, reads, sequence, placements, multimapping, maximum=10):
+    """Apply the ordinary transcript filters to a single mapped end."""
     candidates = []
     for side, hits in enumerate(placements):
-        ambiguous = sequence[side].count(b"N") + sequence[side].count(b"n")
         for hit in hits:
             if (not _spliced_mate_has_coverage(hit, len(sequence[side]))
                     or (len(hit.blocks) > 1 and not index.valid_splice_overhangs(hit))):
                 continue
-            unknown = ambiguous - hit.clipped_ambiguous
-            aligned = sum(size for operation, size in hit.cigar if operation == 0)
-            matches = aligned - unknown - hit.mismatches
-            splice = 2 * (len(hit.blocks) - 1) if hit.junction_score is None else hit.junction_score
-            score = (sum(end - start for start, end in hit.blocks) - unknown
-                     - 2 * hit.mismatches - hit.gap_cost + splice + _genomic_span_penalty(hit.end - hit.start))
-            candidates.append((score, matches, side, hit))
+            # _placement_score credits clipped Ns for callers subtracting
+            # all query Ns. Here only aligned query/reference Ns are neutral.
+            score = (_placement_score(hit) - hit.clipped_ambiguous
+                     - _neutral_query_bases(sequence[side], hit)
+                     - _neutral_reference_bases(index, sequence[side], hit)
+                     + _genomic_span_penalty(hit.end - hit.start))
+            candidates.append((score, side, hit))
     if not candidates:
         return
-    best = max(score for score, _, _, _ in candidates)
-    if best < minimum or not any(score == best and matches >= minimum for score, matches, _, _ in candidates):
+    best = max(score for score, _, _ in candidates)
+    candidates = [item for item in candidates if item[0] >= best - 1]
+    count = len(candidates)
+    limit = 10 if multimapping else 1
+    if count > limit:
         return
-    candidates = [(score, side, hit) for score, _, side, hit in candidates if score >= best - 1]
-    if len(candidates) > (10 if multimapping else 1):
-        return
-    if len(candidates) > 1:
+    if count > 1:
         windows = index.alignment_windows(sequence)
 
         def order(candidate):
@@ -5152,7 +5414,10 @@ def _mapped_mate_records(index, header, name, reads, sequence, placements, multi
 
         candidates.sort(key=order)
     primary = next(i for i, (score, _, _) in enumerate(candidates) if score == best)
-    count = len(candidates)
+    _, side, hit = candidates[primary]
+    pair = (hit, None) if side == 0 else (None, hit)
+    if _ordinary_filter_reason(index, sequence, best, pair, maximum, count, limit) is not None:
+        return
     mapq = (0, 255, 3, 1, 1)[count] if count < 5 else 0
     for i, (score, side, hit) in enumerate(candidates):
         read = reads[side]
@@ -5161,7 +5426,7 @@ def _mapped_mate_records(index, header, name, reads, sequence, placements, multi
         row.flag = 0x9 | (0x40 if side == 0 else 0x80) | (0x10 if hit.reverse else 0)
         if i != primary:
             row.flag |= 0x100
-        if (read.comment or "").split(":", 2)[1:2] == ["Y"]:
+        if _failed_qc(reads[0]):
             row.flag |= 0x200
         row.reference_id, row.reference_start = hit.contig, hit.start
         row.mapping_quality, row.cigartuples = mapq, hit.cigar
@@ -5382,12 +5647,12 @@ def _legacy_window_transcripts(index, sequence, mismatch_limit, *, annotated_mat
                                stitch_retained=False, retained_indels=0, linear_window=None,
                                stitch_limits=_EXPRESSION_STITCH_MISMATCHES, max_mate_gap=_MAX_WINDOW_GAP,
                                linear_indexed_halves=False, short_splice_seeds=False, chimeric_alternates=False,
-                               require_spliced_mate_coverage=False):
+                               require_spliced_mate_coverage=False, retain_short_linear=False):
     """Reuse ranked transcripts for the same read and window options."""
     args = (sequence, mismatch_limit, annotated_mate, short_seed_mate, short_seed_minimum,
             spliced_arms, arm_budget_mate, include_secondary, stitch_retained, retained_indels, linear_window,
             stitch_limits, max_mate_gap, linear_indexed_halves, short_splice_seeds, chimeric_alternates,
-            require_spliced_mate_coverage)
+            require_spliced_mate_coverage, retain_short_linear)
     cached = getattr(index, "_cached_window_transcripts", None)
     return _build_legacy_window_transcripts(index, *args) if cached is None else cached(*args)
 
@@ -5397,13 +5662,17 @@ def _build_legacy_window_transcripts(index, sequence, mismatch_limit, annotated_
                                      stitch_retained=False, retained_indels=0, linear_window=None,
                                      stitch_limits=_EXPRESSION_STITCH_MISMATCHES, max_mate_gap=_MAX_WINDOW_GAP,
                                      linear_indexed_halves=False, short_splice_seeds=False, chimeric_alternates=False,
-                                     require_spliced_mate_coverage=False):
+                                     require_spliced_mate_coverage=False, retain_short_linear=False):
     """Rank complete ordinary transcripts in each window using its retained seeds."""
     sizes = tuple(map(len, sequence))
-    uncalled = tuple(bool(read.translate(None, _BASES)) for read in sequence) if stitch_retained else ()
     windows, pieces = _rescue_seed_windows(index, sequence)
     if pieces is None:
         return ()
+    if stitch_retained:
+        return stitch_windows(
+            index, tuple(read.translate(_ENCODE_UNKNOWN) for read in sequence), mismatch_limit,
+            stitch_limits, windows, pieces, StarPlacement, chimeric=stitch_limits == _CHIMERIC_STITCH_MISMATCHES,
+            include_secondary=include_secondary, only_window=linear_window, all_alternates=chimeric_alternates)
     contexts = {rank: (contig, strand) for (contig, strand), bins in windows.items() for rank in bins.values()}
     ordered = []
     for window, retained in pieces.items():
@@ -5417,7 +5686,7 @@ def _build_legacy_window_transcripts(index, sequence, mismatch_limit, annotated_
         queries = tuple((read.translate(_REVERSE_BASES)[::-1] if side == reverse_side else read)
                         .translate(_ENCODE_UNKNOWN) for side, read in enumerate(sequence))
         seeds = [[], []]
-        short_starts = [[], []]
+        linear_only = [[], []] if retain_short_linear else None
         junction_starts = [set(), set()]
         junction_pieces = defaultdict(lambda: ([], []))
         window_hits = [set(), set()]
@@ -5441,8 +5710,9 @@ def _build_legacy_window_transcripts(index, sequence, mismatch_limit, annotated_
                     seeds[side].append(seed)
                 else:
                     junction_starts[side].add(seed)
-            elif short_splice_seeds and junction is None and width >= short_seed_minimum:
-                short_starts[side].append(seed)
+            elif junction is None:
+                if retain_short_linear:
+                    linear_only[side].append(seed)
             if spliced_arms and junction is not None:
                 if position + width == junction[0]:
                     junction_pieces[side, junction][0].append((position, position + width, offset, offset + width))
@@ -5520,17 +5790,20 @@ def _build_legacy_window_transcripts(index, sequence, mismatch_limit, annotated_
         for side, candidates in enumerate(seeds):
             # Keep the junction identity for multi-exon stitching. Treating its
             # halves as unannotated seeds opens unrelated splice combinations.
-            for seed in (*candidates, *sorted(junction_starts[side].difference(candidates))):
+            # A short retained seed may extend into a competitive linear arm.
+            # Keep it out of ordinary paired and splice combinations.
+            linear_starts = linear_only[side] if retain_short_linear else ()
+            for seed in (*candidates, *linear_starts, *sorted(junction_starts[side].difference(candidates))):
                 fragment = _LegacySeedFragment(*seed)
                 remaining = mismatch_limit - extend(side, fragment, reverse, mismatch_limit)
                 extend(side, fragment, not reverse, remaining)
                 hit = placement(side, fragment)
-                if spliced_arms or stitch_retained:
+                if spliced_arms and seed not in linear_starts:
                     window_hits[side].add(hit)
                 span = hit.end - hit.start
                 score = _placement_score(hit) + _genomic_span_penalty(span) - _neutral_reference_bases(index, sequence[side], hit)
                 transcripts.append((score, span, (hit, None) if side == 0 else (None, hit)))
-                if window_mate is not None and side != mate_side and not hit.mismatches:
+                if window_mate is not None and side != mate_side and not hit.mismatches and seed not in linear_starts:
                     for pair_score, pair_span, a, b in paired_candidates((hit,), (window_mate,), max_gap=max_mate_gap):
                         transcripts.append((pair_score, pair_span, (a, b) if side == 0 else (b, a)))
 
@@ -5548,7 +5821,7 @@ def _build_legacy_window_transcripts(index, sequence, mismatch_limit, annotated_
                     for pair_score, pair_span, a, b in paired_candidates((arm,), (window_mate,)):
                         transcripts.append((pair_score, pair_span, (a, b) if split_side == 0 else (b, a)))
 
-        if spliced_arms or stitch_retained:
+        if spliced_arms:
             splice_hits = [set(), set()]
             budget = [mismatch_limit, mismatch_limit]
             stitch_side = None
@@ -5574,68 +5847,15 @@ def _build_legacy_window_transcripts(index, sequence, mismatch_limit, annotated_
                         splice_hits[stitch_side].update(_stitch_novel_window_pair(
                             index, sequence[stitch_side], anchor, first, second, budget[stitch_side]))
                 window_hits[1 - stitch_side].add(anchor)
-            if stitch_retained:
-                cores = [set(), set()]
-                raw_linear = [set(), set()]
-                for side, anchors in enumerate(seeds):
-                    strand = side == reverse_side
-                    indexed = tuple(fragments for (mate_side, _), fragments in junction_pieces.items() if mate_side == side)
-                    cores[side] = _retained_splice_placements(index, queries[side], contig, strand,
-                                                              (*anchors, *short_starts[side]), mismatch_limit,
-                                                              indexed, stitch_limits)
-                    raw_linear[side] = {placement(side, _LegacySeedFragment(*seed)) for seed in anchors}
-                    # A retained indexed flank can start a mate without its opposite flank.
-                    raw_linear[side].update(
-                        placement(side, _LegacySeedFragment(lo, hi, start, end))
-                        for halves in indexed for fragments in halves for start, end, lo, hi in fragments)
-                    new_hits = set()
-                    if retained_indels:
-                        linear = [(lo, start, hi - lo) for lo, hi, start, _ in anchors]
-                        inserted = index.retained_insertion_placements(
-                            sequence[side], linear, contig, strand, retained_indels, mismatch_limit)
-                        splice_hits[side].update(inserted)
-                        new_hits.update(inserted)
-                    for core in cores[side]:
-                        hit = _extend_retained_splice_end(index, queries[side], core, not reverse,
-                                                         mismatch_limit - core.mismatches)
-                        hit = _extend_retained_splice_end(index, queries[side], hit, reverse,
-                                                         mismatch_limit - hit.mismatches)
-                        if index.valid_splice_overhangs(hit):
-                            new_hits.add(hit)
-                    for hit in new_hits:
-                        span = hit.end - hit.start
-                        score = (_placement_score(hit) + _genomic_span_penalty(span)
-                                 - _neutral_reference_bases(index, sequence[side], hit))
-                        transcripts.append((score, span, (hit, None) if side == 0 else (None, hit)))
-                spliced_pairs = set(product(cores[forward_side], cores[reverse_side] | raw_linear[reverse_side]))
-                spliced_pairs.update(product(raw_linear[forward_side], cores[reverse_side]))
-                for first, second in spliced_pairs:
-                    pair = _extend_retained_splice_pair(index, first, second, queries[forward_side],
-                                                       queries[reverse_side], reverse, mismatch_limit)
-                    if pair is None or not all(index.valid_splice_overhangs(hit) for hit in pair):
-                        continue
-                    for score, span, a, b in paired_candidates((pair[0],), (pair[1],), max_gap=max_mate_gap, index=index):
-                        score -= (_neutral_reference_bases(index, sequence[forward_side], a)
-                                  + _neutral_reference_bases(index, sequence[reverse_side], b))
-                        transcripts.append((score, span, (b, a) if reverse else (a, b)))
             for side in (0, 1):
                 other = window_hits[1 - side] | splice_hits[1 - side]
                 for score, span, a, b in paired_candidates(splice_hits[side], other, max_gap=max_mate_gap,
                                                             max_mismatches=mismatch_limit):
-                    if stitch_retained:
-                        score -= (_neutral_reference_bases(index, sequence[side], a)
-                                  + _neutral_reference_bases(index, sequence[1 - side], b))
                     transcripts.append((score, span, (a, b) if side == 0 else (b, a)))
-        if stitch_retained or require_spliced_mate_coverage:
+        if require_spliced_mate_coverage and not chimeric_alternates:
             transcripts = [entry for entry in transcripts if all(
-                hit is None or ((not stitch_retained or _passes_annotated_exon_lengths(index, hit))
-                                and (chimeric_alternates or _passes_spliced_mate_coverage(hit, size)))
+                hit is None or _passes_spliced_mate_coverage(hit, size)
                 for hit, size in zip(entry[2], sizes, strict=True))]
-        if any(uncalled):
-            transcripts = [
-                (score - sum(_neutral_query_bases(sequence[side], hit) for side, hit in enumerate(hits)
-                             if hit is not None and uncalled[side]), span, hits)
-                for score, span, hits in transcripts]
         if chimeric_alternates:
             return tuple((score, span, window, hits) for score, span, hits in
                          sorted(dict.fromkeys(transcripts), key=lambda entry: (-entry[0], entry[1])))
@@ -6095,9 +6315,67 @@ def _competing_retained_insertion(index, reads, pair, initial_limit, mismatch_li
     return None
 
 
+def _ordinary_filter_reason(index, sequence, score, hits, maximum, count, max_multi):
+    """Apply ReadAlign::mappedFilter to the best retained ordinary transcript."""
+    width = sum(map(len, sequence))
+    minimum = int(0.66 * width)
+    if score < minimum:
+        return "1"
+    aligned = edits = unknown = 0
+    for read, hit in zip(sequence, hits, strict=True):
+        if hit is None:
+            continue
+        aligned += sum(size for op, size in hit.cigar if op in (0, 7, 8))
+        edits += hit.mismatches
+        if b"N" in read:
+            unknown += _neutral_query_bases(read, hit)
+        unknown += _neutral_reference_bases(index, read, hit)
+    if aligned - edits - unknown < minimum:
+        return "1"
+    if edits > min(maximum, width) or edits > 0.3 * aligned:
+        return "2"
+    if count > max_multi:
+        return "3"
+    return None
+
+
+def _finish_unpaired_window(bam, index, name, reads, sequence, maximum, max_indel):
+    """Resolve the final Within-BAM fallback after chimeric search has failed."""
+    ranked = _legacy_window_transcripts(
+        index, sequence, maximum, spliced_arms=True, include_secondary=True,
+        stitch_retained=True, retained_indels=max_indel, stitch_limits=_CHIMERIC_STITCH_MISMATCHES)
+    # stitchPieces clears nW when no transcript improves the zero-score
+    # initial alignment. Its mismatch count is also reset.
+    if not ranked or ranked[0][0] <= 0:
+        _write_unmapped_pair(bam, index, name, reads, 0, 0, "0")
+        return None
+    score, span, _, hits = ranked[0]
+    edits = sum(hit.mismatches for hit in hits if hit is not None)
+    count = sum(candidate[0] >= score - 1 for candidate in ranked)
+    reason = _ordinary_filter_reason(index, sequence, score, hits, maximum, count, 1)
+    if reason is not None:
+        _write_unmapped_pair(bam, index, name, reads, max(0, score), edits, reason)
+        return None
+    if all(hits):
+        return score, span, *hits
+    # Only one mate mapped in the best transcript. The unmapped end has
+    # no own coordinates, but its next-reference fields describe the mate.
+    for side, read in enumerate(reads):
+        row = _alignment_row(index, bam.header, name, read, hits[side], hits[1 - side],
+                             side, standard_chimeric=True, first_read=reads[0])
+        if hits[side] is None:
+            row.reference_id = row.reference_start = -1
+            row.set_tags((("NH", 0), ("HI", 0), ("AS", score), ("nM", edits), ("uT", "4", "A")))
+        else:
+            row.set_tag("AS", score)
+            row.set_tag("nM", edits)
+        bam.write(row)
+    return None
+
+
 def _write_unmapped_pair(bam, index, name, reads, score, edits, reason):
     for side, read in enumerate(reads):
-        row = _alignment_row(index, bam.header, name, read, None, None, side)
+        row = _alignment_row(index, bam.header, name, read, None, None, side, first_read=reads[0])
         row.set_tags((("NH", 0), ("HI", 0), ("AS", score), ("nM", edits), ("uT", reason, "A")))
         bam.write(row)
 
@@ -6400,7 +6678,18 @@ def _short_encompassing_chimera(index, sequence, rows, mismatch_limit, minimum, 
         return None
     score, _, window, hits = ranked[0]
     width = sum(map(len, sequence))
-    if score >= int(0.66 * width) or all(hits):
+    if all(hits):
+        # The recursive search already examined short anchors and paired
+        # fragments. A winning pair with no free outer end cannot start the
+        # old detector, even when two single-end hits are individually strong.
+        # Keep mappedFilter's short classification in that case.
+        start, stop = _window_query_extent(hits, tuple(map(len, sequence)))
+        if start < minimum and width - stop < minimum:
+            reason = _ordinary_filter_reason(index, sequence, score, hits, mismatch_limit, 1, 1)
+            if reason == "1":
+                return score, sum(hit.mismatches for hit in hits)
+        return None
+    if score >= int(0.66 * width):
         return None
     side = int(hits[0] is None)
     main = hits[side]
@@ -6421,23 +6710,9 @@ def _short_encompassing_chimera(index, sequence, rows, mismatch_limit, minimum, 
     if retained is None:
         return None
     mate_seeds = [piece for piece in retained[window] if piece[3] != side]
+    # Every eligible seed is included in the first recursive scan. Running
+    # it again with a smaller seed cutoff cannot discover a different pair.
     if not all(spliced):
-        if not any(minimum <= width < 14 for _, _, width, *_ in mate_seeds):
-            return None
-        # With alignMatesGapMax=0, STAR may stitch distant fragments already in one window.
-        joined = _legacy_window_transcripts(
-            index, sequence, mismatch_limit, short_seed_mate=(side, main), short_seed_minimum=minimum,
-            spliced_arms=True, stitch_retained=True, retained_indels=max_indel,
-            stitch_limits=_CHIMERIC_STITCH_MISMATCHES, max_mate_gap=max(index.lengths))
-        if not joined:
-            return None
-        joined_score, _, joined_window, pair = joined[0]
-        if (joined_window != window or not all(pair) or not matches_reported(pair)
-                or not score < joined_score < int(0.66 * width)):
-            return None
-        first, last = _window_query_extent(pair, tuple(map(len, sequence)))
-        if first < minimum and width - last < minimum:
-            return joined_score, sum(hit.mismatches for hit in pair)
         return None
     if mate_seeds:
         return None
@@ -6484,10 +6759,10 @@ def _spliced_chimera_in_primary_window(index, reads, ranked, maximum, minimum, g
     start, stop = _window_query_extent(primary, lengths)
     terminal_sides = {side for side, clip in enumerate((start, width - stop)) if clip >= minimum}
     _, retained = _rescue_seed_windows(index, reads)
-    if not retained or not any(
-        side in terminal_sides and junction is not None
-        for _, _, _, side, junction, _ in retained.get(window, ())
-    ):
+    # The legacy detector compares every other retained transcript from
+    # the main window. A linear arm can start at a genomic seed or at
+    # either flank of an indexed junction, even if no splice is retained.
+    if not retained or not any(piece[3] in terminal_sides for piece in retained.get(window, ())):
         return None
 
     local = _legacy_window_transcripts(
@@ -6533,8 +6808,8 @@ def _spliced_chimera_in_primary_window(index, reads, ranked, maximum, minimum, g
         return None
     side = split_sides[0]
     extra = alternative[side]
-    if all(op != 3 for op, _ in extra.cigar):
-        return None
+    # A transcript without introns has no unstranded intron to reject.
+    # Preserve the ordered same-strand jump check on the trimmed arms.
     arms = _trim_chimera_in_template_order(
         index, reads[side], side, primary[side], extra, scoring,
         same_contig_gap=_MAX_WINDOW_GAP, read_gap=gap, directional_gap=True)
@@ -6558,41 +6833,58 @@ def _retained_legacy_pair_decision(index, reads, rows, split, maximum, minimum, 
     local_split = same_reference_split and all(op in (0, 4) for row in split for op, _ in row.cigartuples)
     spliced_local_split = (same_reference_split and len(split) == 2 and split[0].is_reverse == split[1].is_reverse
                            and any(op == 3 for row in split for op, _ in row.cigartuples))
-    undercovered_splice = any(not row.is_supplementary and any(op == 3 for op, _ in row.cigartuples)
-                              and row.query_alignment_length < int(0.66 * len(reads[int(row.is_read2)]))
-                              for row in split)
-    if not (bare or local_split or undercovered_splice or spliced_local_split):
+    undercovered_splice = any(not row.is_supplementary and not _passes_spliced_mate_coverage(
+        row, len(reads[int(row.is_read2)])) for row in split)
+    # A locally completed splice is not necessarily a retained transcript.
+    # STAR checks each spliced mate before ranking windows, regardless of
+    # whether the supplemental arm shares the primary chromosome.
+    short_supplement = (
+        not undercovered_splice and len(rows) == 3 and len(split) == 2
+        and not any(row.is_proper_pair for row in rows)
+        and any(row.is_supplementary and not _passes_spliced_mate_coverage(
+            row, len(reads[int(row.is_read2)])) for row in split)
+    )
+    if not (bare or local_split or undercovered_splice or spliced_local_split or short_supplement):
         return None
     lengths = tuple(map(len, reads))
     width = sum(lengths)
     ranked = _legacy_window_transcripts(
         index, reads, maximum, spliced_arms=True, include_secondary=True, stitch_retained=True,
         retained_indels=max_indel, stitch_limits=_CHIMERIC_STITCH_MISMATCHES,
-        linear_indexed_halves=undercovered_splice)
+        linear_indexed_halves=undercovered_splice, retain_short_linear=short_supplement)
     if not ranked or not all(ranked[0][3]):
         return None
     score, span, window, hits = ranked[0]
     edits = sum(hit.mismatches for hit in hits)
-    aligned = sum(length for hit in hits for op, length in hit.cigar if op == 0)
-    floor = int(0.66 * width)
-    too_short = score < floor or aligned - edits < floor
+    count = sum(entry[0] >= score - 1 for entry in ranked)
+    reason = _ordinary_filter_reason(index, reads, score, hits, maximum, count, 1)
+    too_short = reason == "1"
     short_linear = (bare and too_short and all(len(hit.blocks) == 1 and not hit.gap_cost
                     and (hit.clip_left or hit.clip_right) for hit in hits))
     start, stop = _window_query_extent(hits, lengths)
     terminal_room = start >= minimum or width - stop >= minimum
     splice_motif = _window_splice_orientation(index, hits)
     invalid_splice = not splice_motif and any(any(op == 3 for op, _ in hit.cigar) for hit in hits)
+    if short_supplement:
+        # Only replace a fallback whose primaries match a unique, valid pair.
+        if reason is not None:
+            return None
+        primaries = {(int(row.is_read2), row.reference_id, row.reference_start, row.is_reverse, tuple(row.cigartuples))
+                     for row in rows if not (row.is_supplementary or row.is_unmapped)}
+        retained_pair = {(side, hit.contig, hit.start, hit.reverse, hit.cigar) for side, hit in enumerate(hits)}
+        if not primaries or not primaries.issubset(retained_pair):
+            return None
     if terminal_room and not invalid_splice:
         if bare or spliced_local_split:
             recovered = _spliced_chimera_in_primary_window(
                 index, reads, ranked, maximum, minimum, gap, scoring, max_indel)
             if recovered is not None:
                 return "chimeric", recovered
-        if bare or undercovered_splice:
+        if bare or undercovered_splice or short_supplement:
             recovered = _legacy_window_chimera(
                 index, reads, maximum, minimum, gap, scoring, spliced_arms=True, stitch_retained=True,
                 retained_indels=max_indel, same_contig_gap=_MAX_WINDOW_GAP, allow_annotated_read_gap=True,
-                ordinary_candidate=ranked[0])
+                ordinary_candidate=ranked[0], retain_short_linear=short_supplement)
             if recovered is not None and recovered[2].contig != recovered[3].contig:
                 return "chimeric", recovered
         chim_floor = max(scoring.minimum_score, width - scoring.maximum_drop)
@@ -6610,9 +6902,12 @@ def _retained_legacy_pair_decision(index, reads, rows, split, maximum, minimum, 
                 return None
     if too_short:
         return ("unmapped", (score, edits, "1")) if invalid_splice or undercovered_splice or short_linear else None
-    if len(ranked) > 1 and ranked[1][0] >= score - 1 and all(ranked[1][3]):
-        return ("unmapped", (score, edits, "3")) if bare else None
+    if reason is not None:
+        return ("unmapped", (score, edits, reason)) if bare else None
     if bare and all(not (hit.clip_left or hit.clip_right) for hit in hits):
+        return "paired", (score, span, *hits)
+    if short_supplement:
+        # No retained rival passed the joint score and read-gap tests.
         return "paired", (score, span, *hits)
     if not local_split or any(hit.contig != split[0].reference_id for hit in hits):
         return None
@@ -6883,14 +7178,14 @@ def _legacy_window_chimera(index, sequence, maximum, minimum, gap, scoring, *, s
                            reversed_novel=False, retained_chain=False, allow_annotated_read_gap=False,
                            reported_supplement=None, allow_insertion_mate=False, ordinary_candidate=None,
                            stitch_retained=False, retained_indels=0, ordinary_window_split=False, same_window_alternates=False,
-                           legacy_pair_rejections=None):
+                           legacy_pair_rejections=None, retain_short_linear=False):
     """Choose the winning complete pair and its legacy secondary window."""
     complete_short_windows = stitch_retained and short_seed_mate is not None
     ordered = _legacy_window_transcripts(index, sequence, maximum, annotated_mate=annotated_mate,
                                          short_seed_mate=short_seed_mate, short_seed_minimum=minimum, spliced_arms=spliced_arms,
                                          arm_budget_mate=arm_budget_mate, stitch_retained=stitch_retained,
                                          retained_indels=retained_indels, stitch_limits=_CHIMERIC_STITCH_MISMATCHES,
-                                         short_splice_seeds=complete_short_windows,
+                                         short_splice_seeds=complete_short_windows, retain_short_linear=retain_short_linear,
                                          require_spliced_mate_coverage=not stitch_retained and (
                                              spliced_arms or annotated_mate is not None))
     if ordinary_candidate is not None:
@@ -7004,7 +7299,7 @@ def _legacy_window_chimera(index, sequence, maximum, minimum, gap, scoring, *, s
         return None
     main, supplement = pieces
     paired_mismatches = main.mismatches + mate.mismatches
-    if ordinary_window_split:
+    if ordinary_window_split or stitch_retained:
         # The chromosome windows are filtered before chimJunction shifts the
         # breakpoint. Extending the supplementary segment across the read gap
         # can legitimately raise its reported edit distance above this limit.
@@ -8099,7 +8394,8 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
                            max_indel: int = 0, chimeric: bool = False, keep_unpaired: bool = False,
                            keep_unmapped: bool | None = None,
                            chim_segment_min: int = 10, chim_read_gap: int = 3,
-                           chim_scoring: ChimeraScoring | None = None, records=None) -> dict[str, int]:
+                           chim_scoring: ChimeraScoring | None = None, records=None, junction_output=None,
+                           progress=None, junction_capacity=None, sort_sample=None) -> dict[str, int]:
     """Write paired alignments from the enabled stages as BAM."""
     if max_mismatches < 0 or clip_ends < 0 or chim_segment_min < 8 or chim_read_gap < 0:
         raise ValueError("Mismatch and soft clipping limits must be nonnegative")
@@ -8111,6 +8407,19 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
               "SQ": [{"SN": name, "LN": length} for name, length in zip(index.names, index.lengths, strict=True)]}
     total = written = 0
     expression = keep_unpaired and not chimeric and not keep_unmapped
+    legacy_chimeric = (chimeric and keep_unmapped and not multimapping
+                       and chim_scoring is not None and chim_scoring.max_segments == 2)
+    # The two paired profiles are full short-read mappings. Exact matching,
+    # clipped-end recovery and short indel searches below are for callers
+    # that explicitly request the older, partial search stages.
+    use_window_tables = (extend_annotated and novel and keep_unpaired
+                         and ((expression and multimapping) or legacy_chimeric))
+    if use_window_tables:
+        profile = "chimeric" if chimeric else "expression"
+        header["HD"].pop("SO")
+        header["PG"] = [{"ID": "nextneopi-star", "PN": "nextneopi-workflow"}]
+        header["CO"] = [f"nextneopi.star_alignment.write_exact_star_pairs profile={profile}"]
+    stitch_limits = _CHIMERIC_STITCH_MISMATCHES if chimeric else _EXPRESSION_STITCH_MISMATCHES
     pair_mismatch_limit = max_mismatches if expression else None
     select_pairs = _select_chimeric_pairs if chimeric else _select_pairs
     place = index.annotated_placements if extend_annotated or novel or noncanonical else index.exact_placements
@@ -8118,20 +8427,51 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
         if records is None:
             if len(reads) != 2:
                 raise ValueError("Paired STAR alignment requires two FASTQs")
-            records = zip(*(inputs.enter_context(FastxFile(str(path))) for path in reads), strict=True)
+            if use_window_tables:
+                from .star_paired_input import paired_records
+                records = paired_records(inputs, reads)
+            else:
+                records = zip(*(inputs.enter_context(FastxFile(str(path))) for path in reads), strict=True)
         bam = inputs.enter_context(AlignmentFile(output, "wb", header=header))
+        if sort_sample is not None:
+            bam = sort_sample.wrap(bam)
+        if junction_output is not None:
+            from .star_junction_output import JunctionWriter
+            bam = JunctionWriter(bam, index, junction_output, progress=progress, capacity=junction_capacity)
+            inputs.callback(bam.finish)
         for left, right in records:
+            if junction_output is not None:
+                bam.advance()
             total += 1
             name = left.name.split("/", 1)[0]
             if name != right.name.split("/", 1)[0]:
                 raise ValueError("STAR FASTQ mate identifiers differ")
-            sequence = left.sequence.encode("ascii"), right.sequence.encode("ascii")
+            if use_window_tables:
+                left, right = _clean_paired_input(left), _clean_paired_input(right)
+            sequence = _search_bases(left), _search_bases(right)
+            if use_window_tables:
+                if not all(sequence):
+                    raise ValueError("STAR requires a nonempty sequence for each mate")
+                if sum(map(len, sequence)) + 1 > _PAIRED_QUERY_MAX:
+                    raise ValueError("STAR paired query exceeds DEF_readSeqLengthMax including the spacer")
+                # readLoad checks the original token (including '@') before
+                # trimming the slash suffix from the copied first header.
+                if len(left.name.encode("utf-8")) + 1 >= 50_000 - 1:
+                    raise ValueError("STAR read name exceeds DEF_readNameLengthMax")
+                if (left.quality is None) != (right.quality is None):
+                    raise ValueError("STAR mate input formats differ")
+                if any(read.quality is not None and len(read.quality) != len(read.sequence) for read in (left, right)):
+                    raise ValueError("STAR FASTQ quality and sequence lengths differ")
+                windows, pieces = _rescue_seed_windows(index, sequence)
+                written += write_paired_windows(
+                    index, bam, name, (left, right), tuple(read.translate(_ENCODE_UNKNOWN) for read in sequence),
+                    max_mismatches, stitch_limits, windows, pieces, StarPlacement, segment_min=chim_segment_min,
+                    read_gap=chim_read_gap, scoring=chim_scoring if chimeric else None)
+                continue
             ambiguous = sum(item.count(b"N") + item.count(b"n") for item in sequence)
             a, b = place(sequence[0]), place(sequence[1])
             known_a, known_b = a, b
             selected, primary = select_pairs(index, sequence, a, b, ambiguous, multimapping, pair_mismatch_limit)
-            legacy_chimeric = (chimeric and keep_unmapped and not multimapping
-                               and chim_scoring is not None and chim_scoring.max_segments == 2)
             # Expression records from the initial search also require a retained
             # window. STAR clears all windows when one overflows with anchors.
             check_rescued_windows = expression or (not selected and legacy_chimeric)
@@ -8153,6 +8493,14 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
                         and not _local_indexed_terminal_has_seed(index, sequence, selected[0][2:])):
                     selected, primary = _competing_stitched_expression_pairs(
                         index, sequence, selected, max_mismatches, require_retained=True)
+                elif expression and multimapping and max_indel and not ambiguous and len(selected) == 1:
+                    deletion = _competing_exact_expression_deletion(
+                        index, sequence, selected[0], max_indel, max_mismatches)
+                    if deletion:
+                        side, hits = deletion
+                        (a, b)[side].update(hits)
+                        selected, primary = select_pairs(
+                            index, sequence, a, b, ambiguous, multimapping, pair_mismatch_limit)
                 elif expression and multimapping and max_indel and not ambiguous and len(selected) > 1:
                     lengths = tuple(map(len, sequence))
                     # An exact single-base insertion loses one aligned base and four gap points.
@@ -8291,10 +8639,15 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
                     if not selected:
                         selected, primary = _rescue_expression_both_ends(index, sequence, ambiguous, multimapping,
                                                                          max_mismatches, clipped_placements)
+                        if ambiguous and max_indel and multimapping and len(selected) == 1:
+                            insertion = _competing_ambiguous_shared_insertion(
+                                index, sequence, selected[0], max_indel, max_mismatches)
+                            if insertion:
+                                selected, primary = insertion, 0
                     if not selected:
                         # Preserve the existing mapped-end fallback before local-seed rescue.
                         original_rows = tuple(_mapped_mate_records(index, bam.header, name, (left, right),
-                                                                   sequence, (a, b), multimapping))
+                                                                   sequence, (a, b), multimapping, max_mismatches))
                         if original_rows:
                             for row in original_rows:
                                 bam.write(row)
@@ -8385,7 +8738,8 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
                     index, sequence, max_indel, max_mismatches, chim_segment=chim_segment_min if chimeric else 0)
             if not selected:
                 if keep_unpaired and not chimeric and not keep_unmapped:
-                    for row in _mapped_mate_records(index, bam.header, name, (left, right), sequence, (a, b), multimapping):
+                    for row in _mapped_mate_records(index, bam.header, name, (left, right), sequence, (a, b),
+                                                     multimapping, max_mismatches):
                         bam.write(row)
                 elif chimeric or keep_unpaired or keep_unmapped:
                     if (chimeric and keep_unmapped and not multimapping and not ambiguous
@@ -8774,14 +9128,21 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
                                 if all(hits):
                                     for side, read in enumerate((left, right)):
                                         bam.write(_alignment_row(index, bam.header, name, read, hits[side], hits[1 - side],
-                                                                 side, standard_chimeric=True))
+                                                                 side, standard_chimeric=True, first_read=left))
                                 else:
                                     edits = sum(hit.mismatches for hit in hits if hit is not None)
                                     _write_unmapped_pair(bam, index, name, (left, right), score, edits, "1")
                                 continue
-                        for row in rows:
-                            if keep_unmapped or not row.is_unmapped:
-                                bam.write(row)
+                        if legacy_chimeric and not split and len(rows) == 2 and any(row.is_unmapped for row in rows):
+                            pair = _finish_unpaired_window(bam, index, name, (left, right), sequence,
+                                                           max_mismatches, max_indel)
+                            if pair is None:
+                                continue
+                            selected, primary = [pair], 0
+                        else:
+                            for row in rows:
+                                if keep_unmapped or not row.is_unmapped:
+                                    bam.write(row)
                 if not selected:
                     continue
             if check_rescued_windows and not _rescue_pair_has_seed_window(index, sequence):
@@ -8885,6 +9246,17 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
                         for row in _write_exact_paired_legacy_chimera(index, bam.header, name, (left, right), *split):
                             bam.write(row)
                         continue
+            if expression or legacy_chimeric:
+                # Chimeric records have already been emitted. Only the winning
+                # ordinary transcript determines whether all its alternatives pass.
+                score, _, first, second = selected[primary]
+                reason = _ordinary_filter_reason(index, sequence, score, (first, second), max_mismatches,
+                                                 count, 10 if multimapping else 1)
+                if reason is not None:
+                    if keep_unmapped:
+                        _write_unmapped_pair(bam, index, name, (left, right), max(0, score),
+                                             first.mismatches + second.mismatches, reason)
+                    continue
             written += 1
             mapq = (0, 255, 3, 1, 1)[count] if count < 5 else 0
             for number, (score, span, a, b) in enumerate(selected):
@@ -8894,17 +9266,15 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
                     row.flag = 3 | (0x40 if side == 0 else 0x80) | (0x10 if placement.reverse else 0x20)
                     if number != primary:
                         row.flag |= 0x100
-                    comment = (read.comment or "").split(":", 2)
-                    if len(comment) > 1 and comment[1] == "Y":
+                    if _failed_qc(left):
                         row.flag |= 0x200
                     row.reference_id = row.next_reference_id = placement.contig
                     row.reference_start, row.next_reference_start = placement.start, mate.start
                     row.mapping_quality, row.template_length = mapq, -span if placement.reverse else span
                     row.cigartuples = placement.cigar
                     row.query_sequence = read.sequence.translate(_RC)[::-1] if placement.reverse else read.sequence
-                    quality = read.quality[::-1] if placement.reverse else read.quality
-                    if quality is not None:
-                        row.query_qualities = qualitystring_to_array(quality)
+                    if read.quality is not None:
+                        row.query_qualities = qualitystring_to_array(read.quality[::-1] if placement.reverse else read.quality)
                     row.set_tags((("NH", count), ("HI", number + 1), ("AS", score), ("nM", a.mismatches + b.mismatches)))
                     if chimeric:
                         row.set_tag("NM", alignment_edit_distance(index, placement, row.query_sequence))
@@ -8912,9 +9282,21 @@ def write_exact_star_pairs(index: StarSuffixIndex, reads: tuple[Path, ...], outp
     return {"input_pairs": total, "written_pairs": written}
 
 
+_SEQUENCE_CONTROLS = dict.fromkeys(range(32))
+
+
+def _clean_paired_input(read):
+    """Apply readLoad's sequence-line cleanup before checking quality length."""
+    if read.sequence.isprintable():
+        return read
+    from types import SimpleNamespace
+    return SimpleNamespace(name=read.name, comment=read.comment, quality=read.quality,
+                           sequence=read.sequence.translate(_SEQUENCE_CONTROLS))
+
+
 def write_single_star_reads(index, reads: Path | None, output: Path, *, max_mismatches=3, clip_ends=3, max_indel=3,
                             chimeric=True, keep_unmapped=True, chim_segment_min=10, chim_read_gap=3,
-                            chim_scoring=None, records=None):
+                            chim_scoring=None, records=None, junction_output=None):
     header = {"HD": {"VN": "1.4", "SO": "unsorted"},
               "SQ": [{"SN": name, "LN": length} for name, length in zip(index.names, index.lengths, strict=True)]}
     with ExitStack() as inputs:
@@ -8923,14 +9305,21 @@ def write_single_star_reads(index, reads: Path | None, output: Path, *, max_mism
                 raise ValueError("Single-end STAR alignment requires a FASTQ")
             records = inputs.enter_context(FastxFile(str(reads)))
         bam = inputs.enter_context(AlignmentFile(output, "wb", header=header))
+        if junction_output is not None:
+            from .star_junction_output import JunctionWriter
+            bam = JunctionWriter(bam, index, junction_output)
+            inputs.callback(bam.finish)
         for read in records:
-            sequence = read.sequence.encode("ascii")
+            if junction_output is not None:
+                bam.advance()
+            sequence = _search_bases(read)
             placements = index.annotated_placements(sequence, novel=True)
             if not placements and max_mismatches:
                 placements = index.substitution_placements(sequence, max_mismatches, clip_ends=clip_ends)
             if not placements and max_indel:
                 placements = index.one_indel_placements(sequence, max_indel)
-            for row in fallback_records(index, bam.header, read.name, (read,), (placements,), chimeric=chimeric,
+            name = read.name.split("/", 1)[0]
+            for row in fallback_records(index, bam.header, name, (read,), (placements,), chimeric=chimeric,
                                         minimum=chim_segment_min, mismatch_limit=max_mismatches, gap_limit=chim_read_gap,
                                         scoring=chim_scoring):
                 if keep_unmapped or not row.is_unmapped:

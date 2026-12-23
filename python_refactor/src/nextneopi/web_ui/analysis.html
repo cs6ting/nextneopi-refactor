@@ -5,33 +5,92 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>肿瘤新抗原分析 · nextNEOpi</title>
   <link rel="stylesheet" href="/analysis.css">
+  <link rel="stylesheet" href="/evidence.css">
+  <link rel="stylesheet" href="/orchestration.css">
   <script src="/analysis.js" type="module"></script>
+  <script src="/evidence.js" type="module"></script>
 </head>
-<body>
-  <header class="header">
-    <div class="shell header-inner">
-      <a class="brand" href="/"><span class="mark" aria-hidden="true">N</span>nextNEOpi</a>
-      <nav class="header-navigation" aria-label="主导航">
-        <a class="nav-link" href="/">新建分析</a>
-        <a class="nav-link" href="/#analysis-history">分析记录</a>
-      </nav>
-    </div>
-  </header>
+<body class="workbench workspace-home">
+  <aside class="workbench-sidebar">
+    <a class="workbench-brand" href="/">
+      <span class="workbench-mark" aria-hidden="true">N</span>
+      <span><strong>nextNEOpi</strong><small>分析工作台</small></span>
+    </a>
+    <nav class="workbench-nav" aria-label="主导航">
+      <a href="/workbench">← 科研工作台</a>
+      <p class="workbench-nav-label">病例分析</p>
+      <a href="/reports" data-workspace-link="home" aria-current="page">分析首页</a>
+      <a href="/reports#published" data-workspace-link="reports">病例报告</a>
+      <a href="/reports#analysis-history" data-workspace-link="history">分析记录</a>
+      <p class="workbench-nav-label">流程与证据</p>
+      <a href="/orchestration" data-workspace-link="overview">流程编排</a>
+      <a href="/orchestration?view=tasks" data-workspace-link="tasks">流程任务图</a>
+      <a href="/orchestration?view=research" data-workspace-link="research">任务调研</a>
+      <a href="/orchestration?view=acceptance" data-workspace-link="acceptance">本地验收</a>
+      <a href="/orchestration?view=blind" data-workspace-link="blind">验收盲测</a>
+    </nav>
+    <div class="workbench-local"><span aria-hidden="true"></span>本地工作区</div>
+  </aside>
 
   <main class="shell">
     <div id="input-view">
-      <section class="intro" aria-labelledby="page-title">
-        <span class="demo">演示工作流</span>
-        <h1 id="page-title">肿瘤新抗原分析</h1>
-        <p id="entry-intro">选择测序类型上传样本，或选择一个演示病例。每次分析生成一份独立报告。</p>
+      <section class="intro entry-intro" aria-labelledby="page-title">
+        <div>
+          <span class="demo" id="entry-mode">演示工作流</span>
+          <h1 id="page-title">肿瘤新抗原分析</h1>
+          <p id="entry-intro">选择上传样本或运行演示病例。在报告中逐条追溯候选来源和筛选记录。</p>
+        </div>
+        <svg class="entry-trace" aria-hidden="true" viewBox="0 0 340 142" fill="none" stroke-linecap="round">
+          <g stroke="#74bda2" stroke-width="1.5">
+            <path d="M12 15h60c32 0 28 37 65 37h44c38 0 39 41 76 41h65M12 90h61c34 0 32-38 65-38m-126 0h125M12 127h121c42 0 34-34 76-34h47M12 90h100c33 0 41 3 72 3h36" opacity=".65"/>
+            <path d="M12 127h57c37 0 34-34 74-34h42c32 0 36-41 75-41h62" stroke="#dbfad9" stroke-width="2.5"/>
+          </g>
+          <g fill="#9ed3b3">
+            <circle cx="12" cy="15" r="4"/><circle cx="12" cy="52" r="4"/><circle cx="12" cy="90" r="4"/>
+            <circle cx="138" cy="52" r="5"/><circle cx="322" cy="93" r="4"/>
+          </g>
+          <g fill="#deffd6" stroke="#123f34" stroke-width="2">
+            <circle cx="12" cy="127" r="6"/><circle cx="160" cy="93" r="6"/><circle cx="322" cy="52" r="7"/>
+          </g>
+          <circle cx="322" cy="52" r="16" stroke="#deffd6" opacity=".7"/>
+        </svg>
       </section>
 
       <div id="entry-menu">
+        <section class="workbench-shortcuts" id="home-workspace-summary" aria-label="流程与验收">
+          <a class="workspace-shortcut" href="/orchestration"><strong>流程编排</strong><span>生成计划 · 复核历史</span></a>
+          <a class="workspace-shortcut" href="/orchestration?view=research"><strong>任务调研</strong><span id="home-research-summary">任务 × 方法 × 参考仓库</span></a>
+          <a class="workspace-shortcut" href="/orchestration?view=acceptance"><strong>本地验收</strong><span id="home-acceptance-summary">查看证据与待核查项</span></a>
+          <a class="workspace-shortcut" href="/orchestration?view=blind"><strong>验收盲测</strong><span>Codex 独立判断 · 逐项对照</span></a>
+        </section>
+        <div id="published">
         <a class="card entry-card original-entry" id="original-entry" hidden>
-          <h2>原版病例报告</h2>
-          <p>查看保存的 nextNEOpi 阶段证据和候选短肽。</p>
+          <h2>已发布病例报告</h2>
+          <p>查看各阶段的记录，检索候选短肽并核对证据。</p>
           <span id="original-entry-case"></span>
         </a>
+        <section class="card original-entry" id="original-reports" aria-labelledby="published-title" hidden>
+          <div class="published-header">
+            <h2 id="published-title">已发布病例报告</h2>
+            <input id="published-search" type="search" placeholder="搜索病例编号" aria-label="搜索已发布病例">
+          </div>
+          <p class="muted" id="published-count" role="status"></p>
+          <ul class="example-cases" id="published-cases"></ul>
+        </section>
+        </div>
+        <section class="card original-entry" id="preview-modules" aria-labelledby="preview-title" hidden>
+          <div class="published-header">
+            <h2 id="preview-title">选择一个流程体验编排</h2>
+            <a href="/orchestration?task=arriba_native_evidence">浏览 67 项任务图 →</a>
+          </div>
+          <p class="muted">选择模块后可以修改目标，自行生成计划并复核合成记录。</p>
+          <div class="preview-links">
+            <a href="/orchestration?module=fusion">融合事件 <span>→</span></a>
+            <a href="/orchestration?module=hla">HLA 分型 <span>→</span></a>
+            <a href="/orchestration?module=repertoire">RNA 免疫组库 <span>→</span></a>
+            <a href="/orchestration?module=expression">基因表达 <span>→</span></a>
+          </div>
+        </section>
         <div class="entry-grid">
           <a class="card entry-card" href="/single">
             <h2>单端 WES</h2>
@@ -43,12 +102,12 @@
             <p>肿瘤和正常样本各上传 R1、R2。</p>
             <span>进入双端上传</span>
           </a>
+          <a class="card entry-card" href="/inputs">
+            <h2>论文格式预检</h2>
+            <p>检查 WES / WGS、RNA 和 HLA 输入。</p>
+            <span>生成上游样本清单</span>
+          </a>
         </div>
-        <a class="card entry-card upstream-entry" href="/inputs">
-          <h2>论文格式预检</h2>
-          <p>准备 WES / WGS、FASTQ / BAM、肿瘤 RNA 和已知 HLA 输入。</p>
-          <span>生成上游样本清单</span>
-        </a>
         <section class="card examples" aria-labelledby="examples-title">
           <h2 id="examples-title">演示病例</h2>
           <p id="sample-count" class="muted" role="status">正在读取示例样本…</p>

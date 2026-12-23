@@ -70,6 +70,20 @@ def parse_regions(value):
     return tuple(regions)
 
 
+def includes_cdr3(regions):
+    """One region must include the entire CDR3, even before read positions are known."""
+    aliases = dict(_ALIASES)
+    preceding = {"UTR5Begin", "V5UTRBeginTrimmed", "L1Begin", "L1End", "L2Begin",
+                 "FR1Begin", "CDR1Begin", "FR2Begin", "CDR2Begin", "FR3Begin"}
+    following = {"FR4End", "CBegin", "CExon1End", "CEnd"}
+    for first, start_offset, last, end_offset in regions:
+        first, last = aliases.get(first, first), aliases.get(last, last)
+        if ((first in preceding or first == "CDR3Begin" and start_offset <= 0)
+                and (last in following or last == "FR4Begin" and end_offset >= 0)):
+            return True
+    return False
+
+
 def resolve_regions(regions, points):
     anchors = dict(points)
     for left, right in _ALIASES:

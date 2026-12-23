@@ -28,6 +28,17 @@ _FLAG_ORDER = tuple(
 )
 
 
+# A BAM QNAME cannot contain NUL. The terminator keeps a name before any
+# longer name with that prefix. Generate ranks from the Picard flag order.
+_FLAG_RANKS = {flags: rank for rank, flags in enumerate(sorted(set(_FLAG_ORDER)))}
+_FLAG_SUFFIX = tuple("\0" + chr(_FLAG_RANKS[flags]) for flags in _FLAG_ORDER)
+
+
+def _no_hit_key(read: pysam.AlignedSegment) -> str:
+    """Compact key for the internal BWA writer, which never produces HI."""
+    return read.query_name + _FLAG_SUFFIX[read.flag & _ORDER_FLAGS]
+
+
 def _record_key(read: pysam.AlignedSegment) -> tuple:
     hit = read.get_tag("HI") if read.has_tag("HI") else None
     return read.query_name, _FLAG_ORDER[read.flag & _ORDER_FLAGS], hit is None, hit or 0
@@ -112,8 +123,10 @@ def _merge_levels(runs, workspace, header, threads, *, discard_inputs=True):
 
 
 def write_queryname_bam(reads, header: dict, output: Path, temporary: Path, memory: str, threads: int, *,
-                        record_program: bool = True, parallel_merge: bool = False, direct_output: bool = False) -> None:
+                        record_program: bool = True, parallel_merge: bool = False, direct_output: bool = False,
+                        no_hit_indices: bool = False) -> None:
     """Sort a stream of BAM records and publish the query-name-ordered result."""
+    sort_key = _no_hit_key if no_hit_indices else _record_key
     capacity = _records_per_run(memory)
     with TemporaryDirectory(prefix="query-order-", dir=temporary) as directory, ExitStack() as publication:
         fields = header.setdefault("HD", {})
@@ -133,14 +146,14 @@ def write_queryname_bam(reads, header: dict, output: Path, temporary: Path, memo
             staged = Path(folder) / output.name
         records = list(islice(reads, capacity))
         if len(records) < capacity:
-            records.sort(key=_record_key)
+            records.sort(key=sort_key)
             _write_records(staged, records, header, threads, 6)
         else:
             runs = []
             record_count = 0
             while records:
                 record_count += len(records)
-                records.sort(key=_record_key)
+                records.sort(key=sort_key)
                 path = workspace / f"run-{len(runs)}.bam"
                 _write_records(path, records, header, threads, 1)
                 runs.append(path)

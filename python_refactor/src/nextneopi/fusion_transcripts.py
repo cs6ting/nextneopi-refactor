@@ -4,65 +4,111 @@ from bisect import bisect_left
 from collections import defaultdict
 
 
-def select_transcripts(consensus, point, models, *, donor):
-    """Rank sense transcripts by observed exon overlap and a splice-site bonus."""
-    if "|" not in consensus.sequence:
-        return ()
+def _arm(consensus, donor):
+    """Keep gap markers and repeated coordinates in transcript order."""
     split = consensus.sequence.index("|") if donor else consensus.sequence.rindex("|")
     raw = consensus.coordinates[:split] if donor else consensus.coordinates[split + 1:]
-    bases = [value for value in raw if value is not None]
+    bases = tuple(-1 if value is None else value for value in raw)
+    step = -1 if donor else 1
+    edge = len(bases) - 1 if donor else 0
+    while 0 <= edge < len(bases) and bases[edge] == -1:
+        edge += step
+    if not 0 <= edge < len(bases):
+        return (), None
+    bases = bases[:edge + 1] if donor else bases[edge:]
+    if bases[0] > bases[-1]:
+        bases = bases[::-1]
+        donor = not donor
+    return bases, len(bases) - 1 if donor else 0
+
+
+def _best_transcripts(models, peaks, terminal, coding):
+    # Original iterates an unordered pointer map. Use first exon-index
+    # encounter order here, with annotation order as the final ID tie break.
+    chosen = []
+    for key, peak in peaks.items():
+        if not chosen:
+            chosen.append(key)
+            continue
+        best = chosen[0]
+        if peak == peaks[best] and (key in coding) == (best in coding):
+            chosen.append(key)
+            continue
+        # Both operands are unsigned even if a score decayed before its peak.
+        utr_adjusted = (terminal[key] and terminal[best]
+                        and (peak - terminal[key]) % (1 << 32) >= (peaks[best] - terminal[best]) % (1 << 32))
+        if peak > peaks[best] or (best not in coding and key in coding and (peak == peaks[best] or utr_adjusted)):
+            chosen = [key]
+    if not chosen or not peaks[chosen[0]]:
+        return ()
+    return tuple(models[i] for i in sorted(chosen, key=lambda i: (models[i].bounds[0] - models[i].bounds[1], i)))
+
+
+def select_transcripts(consensus, point, models, *, donor, exon_boundaries=None):
+    """Walk the annotation intervals in the order used by get_transcripts."""
+    if "|" not in consensus.sequence:
+        return ()
+    bases, junction = _arm(consensus, donor)
     if not bases:
         return ()
-    junction = bases[-1] if donor else bases[0]
-    observed = sorted(bases)
-    first, last = observed[0], observed[-1]
-    sense = [model for model in models if model.chrom == point.chrom
-             and model.reverse == ((point.direction == "upstream") == donor)]
-    boundaries = sorted({edge - 1 for model in sense for exon in model.exons for edge in exon})
-    scores, peaks, terminal = defaultdict(int), defaultdict(int), defaultdict(int)
-    coding = set()
-    for left, right in zip(boundaries, boundaries[1:]):
-        if right < first or left >= last:
-            continue
-        begin, end = bisect_left(observed, left + 1), bisect_left(observed, right + 1)
-        last_in_segment = observed[end - 1] if end > begin else last
-        for model in sense:
-            for index, (start, stop) in enumerate(sorted(model.exons)):
-                if not start <= right < stop:
-                    continue
-                count = end - begin
-                scores[model.name] += count
-                if index in (0, len(model.exons) - 1):
-                    terminal[model.name] += count
-                if count and left < junction <= right:
-                    if any(lo <= junction < hi for lo, hi, _ in model.cds):
-                        coding.add(model.name)
-                    if index and junction - start <= 2 or index < len(model.exons) - 1 and stop - 1 - junction <= 2:
-                        scores[model.name] += 10
-                peaks[model.name] = max(peaks[model.name], scores[model.name])
-                missing = min(right, last) - max(last_in_segment + 1, left) + 1
-                if missing < 0:
-                    scores[model.name] = 0
-                else:
-                    scores[model.name] = max(0, scores[model.name] - missing)
-    candidates = [(model, peaks[model.name], model.name in coding, terminal[model.name]) for model in sense
-                  if peaks[model.name]]
-    if not candidates:
+    models = [model for model in models if model.chrom == point.chrom
+              and model.reverse == ((point.direction == "upstream") == donor)]
+    if not models:
         return ()
-    maximum = max(row[1] for row in candidates)
-    nc_terminal = max((r[3] for r in candidates if r[1] == maximum and not r[2]), default=0)
-    coding = [r for r in candidates if r[2] and (r[1] == maximum or nc_terminal and r[3]
-              and r[1] - r[3] >= maximum - nc_terminal)]
-    chosen = coding if coding else [row for row in candidates if row[1] == maximum]
-    top = max(row[1] for row in chosen)
-    return tuple(sorted((r[0] for r in chosen if r[1] == top),
-                        key=lambda tx: (tx.bounds[0] - tx.bounds[1], tx.name)))
+    boundaries = (exon_boundaries(point.chrom) if exon_boundaries is not None else
+                  sorted({edge - 1 for model in models for exon in model.exons for edge in exon}))
+    # Neighbouring genes also split an interval in the contig-wide index.
+    # Materialize only the intervals reached by exons of the requested gene.
+    first = bisect_left(boundaries, bases[0])
+    intervals = defaultdict(list)
+    for key, model in enumerate(models):
+        for index, (start, stop) in enumerate(sorted(model.exons, key=lambda e: (e[1], e[0]))):
+            begin = max(first, bisect_left(boundaries, start))
+            end = bisect_left(boundaries, stop)
+            for block in range(begin, end):
+                intervals[block].append((key, index, start, stop))
+    scores, peaks, terminal = defaultdict(int), {}, defaultdict(int)
+    coding = set()
+    cursor = 0
+    for block in sorted(intervals):
+        right = boundaries[block]
+        left = boundaries[block - 1] if block else intervals[block][0][2] - 1
+        # Consume intervening empty annotation regions, including control characters.
+        if block > first:
+            while cursor < len(bases) and bases[cursor] <= left:
+                cursor += 1
+        if cursor == len(bases):
+            break
+        last = bases[-1]
+        while cursor < len(bases) and bases[cursor] <= right:
+            base = bases[cursor]
+            for key, index, start, stop in intervals[block]:
+                if not start <= base < stop:
+                    continue
+                last = base
+                scores[key] += 1
+                final = len(models[key].exons) - 1
+                if index in (0, final):
+                    terminal[key] += 1
+                if cursor == junction:
+                    if any(lo <= base < hi for lo, hi, _ in models[key].cds):
+                        coding.add(key)
+                    if (index and base - start <= 2) or (index < final and stop - 1 - base <= 2):
+                        scores[key] += 10
+            cursor += 1
+        missing = (min(right, bases[-1]) - max(last + 1, left) + 1) % (1 << 32)
+        for key, _, _, _ in intervals[block]:
+            peaks[key] = max(peaks.get(key, 0), scores[key])
+            scores[key] -= min(missing, scores[key])
+    return _best_transcripts(models, peaks, terminal, coding)
 
 
-def pick_fusion_protein(fasta, points, models, consensus, translate):
+def pick_fusion_protein(fasta, points, models, consensus, translate, *, exon_boundaries=None):
     """Choose the first in-frame pair among equally supported transcripts."""
-    donors = select_transcripts(consensus, points[0], models[0], donor=True)
-    acceptors = select_transcripts(consensus, points[1], models[1], donor=False)
+    donors = select_transcripts(consensus, points[0], models[0], donor=True,
+                                exon_boundaries=exon_boundaries)
+    acceptors = select_transcripts(consensus, points[1], models[1], donor=False,
+                                   exon_boundaries=exon_boundaries)
     if not donors:
         return None, acceptors[0] if acceptors else None, None
     for donor in donors:
@@ -70,5 +116,6 @@ def pick_fusion_protein(fasta, points, models, consensus, translate):
             protein = translate(fasta, points, donor, acceptor, consensus)
             if protein is not None and protein[2] == "in-frame":
                 return donor, acceptor, protein
+    # get_transcripts repeats the first tied hit at the end of each list.
     return donors[0], acceptors[0] if acceptors else None, translate(
         fasta, points, donors[0], acceptors[0] if acceptors else None, consensus)

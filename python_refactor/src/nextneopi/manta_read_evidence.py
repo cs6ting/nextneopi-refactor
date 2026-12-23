@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import groupby, takewhile
+from functools import lru_cache
 import re
 
 import pysam
@@ -82,6 +83,11 @@ def cigar_breakpoints(read: pysam.AlignedSegment, chromosome_length: int, *, min
             position = end
 
 
+@lru_cache(maxsize=1024)
+def _mate_span(cigar):
+    return sum(int(width) for width, op in _SAM_CIGAR.findall(cigar) if op in "MDN=X")
+
+
 def _overlaps_mate(read, read_length):
     if (not read.is_paired or read.mate_is_unmapped or read.reference_id != read.next_reference_id
             or read.is_reverse == read.mate_is_reverse):
@@ -92,8 +98,7 @@ def _overlaps_mate(read, read_length):
     if -difference > read_length:
         return False
     mate_cigar = read.get_tag("MC") if read.has_tag("MC") else None
-    mate_span = (sum(int(width) for width, op in _SAM_CIGAR.findall(mate_cigar) if op in "MDN=X")
-                 if mate_cigar is not None else read_length)
+    mate_span = _mate_span(mate_cigar) if mate_cigar is not None else read_length
     return difference <= mate_span
 
 
@@ -282,6 +287,20 @@ def graph_input_counts(reads: Iterable[pysam.AlignedSegment], proper_pair: tuple
     return counts
 
 
+def _has_unstable_end(read, cigar, reference, offset):
+    # A five-base anchor right at each edge always yields zero
+    # leading/trailing overhang, whether or not the mates overlap.
+    if len(cigar) == 1:
+        op, width = cigar[0]
+        start = read.reference_start - offset
+        if op in _ALIGNED and width >= 5 and 0 <= start and start + width <= len(reference):
+            seq = read.query_sequence
+            if (seq and len(seq) == width and reference.startswith(seq[:5], start)
+                    and reference.startswith(seq[-5:], start + width - 5)):
+                return False
+    return max(semi_aligned_ends(read, reference, offset)) >= 8
+
+
 def count_graph_read(read, proper_pair, counts: Counter, minimum_mapq: int, minimum_size: int,
                      reference: str | None, reference_start: int) -> bool:
     """Update discovery background counts and indicate whether the graph needs the read."""
@@ -298,20 +317,27 @@ def count_graph_read(read, proper_pair, counts: Counter, minimum_mapq: int, mini
         counts["split_supplementary"] += 1
         return True
     counts["primary"] += 1
-    anomalous = proper_pair is not None and classify_pair(read, proper_pair).supports_graph
+    # Only the supports_graph flag is consumed here.
+    anomalous = (proper_pair is not None and read.is_paired and not read.mate_is_unmapped
+                 and (not _inward_pair(read) or abs(read.template_length) > 3 * proper_pair[1] // 2))
     counts["anomalous_pair"] += anomalous
     counts["split"] += split
     counts["split_anomalous_pair"] += split and anomalous
     counts["anomalous_pair_remote"] += (anomalous and read.reference_id >= 0 and read.next_reference_id >= 0
                                       and (read.reference_id != read.next_reference_id
                                            or abs(read.reference_start - read.next_reference_start) >= 10_000))
-    large_indel = any(operation in _INDEL and size >= minimum_size for operation, size in read.cigartuples or ())
+    cigar = read.cigartuples or ()
+    large_indel = False
+    for operation, size in cigar:
+        if operation in _INDEL and size >= minimum_size:
+            large_indel = True
+            break
     counts["large_indel"] += large_indel
     informative = anomalous or split or large_indel
     if reference is None:
         return informative
     semialigned = (minimum_size <= 100 and not split
-                   and max(semi_aligned_ends(read, reference, reference_start)) >= 8)
+                   and _has_unstable_end(read, cigar, reference, reference_start))
     counts["semialigned"] += semialigned
     counts["ignored"] += not (informative or semialigned)
     return informative or semialigned

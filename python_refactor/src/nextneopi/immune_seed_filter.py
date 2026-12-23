@@ -96,6 +96,66 @@ class _SharedWordIndex:
         return int.from_bytes(np.packbits(bits >= _COUNT_GUARD, bitorder="little").tobytes(), "little")
 
 
+def _word_code(word):
+    code = 0
+    for base in word:
+        code = 4 * code + "ACGT".index(base)
+    return code
+
+
+class _SeedTable:
+    """Exact lookup tables for the optional 5-mer mapper and 3-mer count pass."""
+
+    @classmethod
+    def create(cls, index, library):
+        if (library is None or index.mapper_lengths != (5,) or _EXACT_WORD != 3
+                or not 0 < len(index.segments) <= 1024
+                or any(s.kind not in {"V", "J"} or set(s.sequence) - _BASES - {"N"} for s in index.segments)
+                # Preserve the scalar subtraction's rounding at fractional cutoffs.
+                or any(rule.scoring != READ_SCORING or not 10 < rule.minimum_score <= 255
+                       or rule.minimum_score != int(rule.minimum_score)
+                       for _, rule, _, _ in index.groups)):
+            return None
+        return cls(index, library.immune_seed_candidates)
+
+    def __init__(self, index, kernel):
+        self.kernel = kernel
+        size = len(index.segments)
+        self.lanes = (size + 63) // 64 * 64
+        self.mapper = np.zeros((1024, self.lanes // 8), dtype=np.uint8)
+        for word, mask in index.mapper.items():
+            self.mapper[_word_code(word)] = np.frombuffer(mask.to_bytes(self.lanes // 8, "little"), dtype=np.uint8)
+        self.counts = np.zeros((64, self.lanes), dtype=np.uint8)
+        for word, counts in index.shared_words.words.items():
+            # Even the largest supported threshold is 49 occurrences. Extra
+            # copies above 255 cannot change whether this test passes.
+            totals = np.frombuffer(counts[-1].to_bytes(2 * size, "little"), dtype="<u2")
+            self.counts[_word_code(word), :size] = np.minimum(totals, 255)
+        self.minimum = np.full((64, self.lanes), 65535, dtype=np.uint16)
+        self.threshold = np.zeros(self.lanes, dtype=np.uint8)
+        for mask, rule, distances, extension in index.groups:
+            # Segments are sorted by chain and kind. The distance condition
+            # applies to the entire group, not to the allele with the seed.
+            group = slice((mask & -mask).bit_length() - 1, mask.bit_length())
+            self.threshold[group] = ceil((rule.minimum_score - 10) / 5)
+            for word, distance in distances.items():
+                # d <= n + floor((5*n - score)/21) + extension iff
+                # 26*n >= 21*(d - extension) + ceil(score).
+                bound = (21 * (distance - extension) + ceil(rule.minimum_score) + 25) // 26
+                required = max(ceil(rule.minimum_length), ceil(rule.minimum_score / 5), bound)
+                self.minimum[_word_code(word), group] = min(65535, required)
+
+    def candidates(self, sequence):
+        if not sequence.isascii() or len(sequence) >= 65535:
+            return None
+        result = np.empty(self.lanes // 64, dtype=np.uint64)
+        if self.kernel(sequence.encode("ascii"), len(sequence), self.lanes, self.mapper.ctypes.data,
+                       self.counts.ctypes.data, self.minimum.ctypes.data, self.threshold.ctypes.data,
+                       result.ctypes.data):
+            return int.from_bytes(result.tobytes(), "little")
+        return None
+
+
 class ReceptorSeedIndex:
     """Use the existing mapper words, then safe count and boundary bounds."""
 
@@ -138,6 +198,14 @@ class ReceptorSeedIndex:
             (mask, rules[kind], boundaries.get((chain, kind), {}), extensions[chain, kind])
             for (chain, kind), mask in groups.items()
         )
+
+    def select(self, sequence, table=None):
+        if table is not None and (selected := table.candidates(sequence)) is not None:
+            return selected
+        return self.eligible_candidates(sequence, self.mapper_candidates(sequence))
+
+    def batch_table(self, library):
+        return _SeedTable.create(self, library)
 
     def mapper_candidates(self, sequence):
         mask = 0

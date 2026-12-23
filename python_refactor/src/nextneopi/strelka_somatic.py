@@ -345,15 +345,19 @@ def _mismatch_density(read, reference: pysam.FastaFile, flank: int = 20, *,
     return (density[0],) * left + density + (density[-1],) * (len(sequence) - bins - left)
 
 
+@lru_cache(maxsize=2048)
+def _tier_by_flag(flag, mapq):
+    if flag & 0xF04:
+        return ReadTier.REJECTED
+    valid_pair = not flag & 0x1 or flag & 0xA == 0x2
+    return ReadTier.TIER1 if mapq >= 20 and valid_pair else ReadTier.TIER2
+
+
 def read_tier(read) -> ReadTier:
     """Classify a read using the Strelka 2.9.10 tier-1/tier-2 defaults."""
     flag = getattr(read, "flag", None)
     if flag is not None:
-        # Unmapped, secondary, QC-failed, duplicate, or supplementary records are rejected.
-        if flag & 0xF04:
-            return ReadTier.REJECTED
-        valid_pair = not flag & 0x1 or flag & 0xA == 0x2
-        return ReadTier.TIER1 if read.mapping_quality >= 20 and valid_pair else ReadTier.TIER2
+        return _tier_by_flag(flag, read.mapping_quality if not flag & 0xF04 else 0)
     if (read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_qcfail
             or read.is_duplicate):
         return ReadTier.REJECTED
@@ -569,6 +573,8 @@ def _read_key(read):
 
 def _normalize_mapped_read(read, region, region_start):
     cigar = read.cigartuples
+    if len(cigar or ()) == 1 and cigar[0][0] in (0, 7, 8):
+        return read
     if not cigar or not any(op in (1, 2) for op, _ in cigar) or not read.query_sequence:
         return read
     start, normalized = normalize_input_cigar(read.reference_start, cigar, read.query_sequence.upper().encode(),
@@ -712,6 +718,14 @@ def _mapped_quality_translation(mapq: int) -> bytes:
     return bytes(_mapped_quality(quality, mapq) for quality in range(256))
 
 
+def _at_most_three_mismatches(sequence, target):
+    changes = mismatch_offsets(sequence, target)
+    for _ in range(3):
+        if next(changes, None) is None:
+            return True
+    return next(changes, None) is None
+
+
 def _tier1_screen(bam, reference, chrom, start, end, positions, changes, ref_bases):
     """Accumulate Tier 1 qualities for the somatic grid in batches of CIGAR blocks."""
     points = np.asarray(positions, dtype=np.intp)
@@ -748,11 +762,24 @@ def _tier1_screen(bam, reference, chrom, start, end, positions, changes, ref_bas
         quality = np.frombuffer(qualities, dtype=np.uint8)[query[keep]]
         count_observations(indexes[keep], observed[keep], quality)
 
+    moved_starts = {key[2] for key in replaced}
     for read in bam.fetch(chrom, start, end):
-        if read_tier(read) != ReadTier.TIER1 or (replaced and _read_key(read) in replaced):
+        if read_tier(read) != ReadTier.TIER1:
             continue
+        original = read
         input_start = read.reference_start
-        read = _normalize_mapped_read(read, region, region_start)
+        cigar = read.cigartuples or ()
+        if len(cigar) != 1 or cigar[0][0] not in (0, 7, 8):
+            read = _normalize_mapped_read(read, region, region_start)
+            cigar = read.cigartuples or ()
+        # Use the normalized alignment: an indel can move the start.
+        # No CIGAR block can project a base outside the reference span.
+        stop = read.reference_end
+        index = bisect_left(positions, read.reference_start)
+        if stop is None or index == len(positions) or positions[index] >= stop:
+            continue
+        if input_start in moved_starts and _read_key(original) in replaced:
+            continue
         if isinstance(bam, ReadWindow) and not bam.keeps_for_pileup(read, input_start):
             continue
         sequence = read.query_sequence
@@ -760,13 +787,17 @@ def _tier1_screen(bam, reference, chrom, start, end, positions, changes, ref_bas
         if not sequence or not qualities_buffer or read.reference_end is None:
             continue
         sequence = sequence.upper().encode()
-        mapped, cigar = read.reference_start, read.cigartuples or ()
-        if _has_overlong_indel(cigar):
+        mapped = read.reference_start
+        if len(cigar) > 2 and _has_overlong_indel(cigar):
             continue
         left, right = mapped - region_start, read.reference_end - region_start
         target = region[left:right] if 0 <= left <= right <= len(region) else None
         begin, stop = _read_bounds(sequence, read.is_reverse)
-        if len(cigar) == 1 and cigar[0][0] in (0, 7, 8) and sequence == target:
+        # A Tier 1 window never rejects a base if the entire ungapped
+        # alignment has at most three differences, even before end trimming.
+        if (len(cigar) == 1 and cigar[0][0] in (0, 7, 8) and target is not None
+                and len(sequence) == len(target)
+                and (sequence == target or _at_most_three_mismatches(sequence, target))):
             if begin >= stop:
                 continue
             blocks.append((mapped + begin, mapped + stop, len(bases) + begin))
@@ -831,13 +862,20 @@ def _realigned_snv_columns(bam, reference, chrom, start, end, edits, targets, *,
     if isinstance(bam, ReadWindow) and bam.chrom == chrom and bam.start <= fetch_start <= fetch_end <= bam.end:
         alignments = bam.realignments
     for read in bam.fetch(chrom, fetch_start, fetch_end):
-        if read_tier(read) == ReadTier.REJECTED or read.query_sequence is None or read.query_qualities is None:
+        if read_tier(read) == ReadTier.REJECTED or read.query_sequence is None:
             continue
         read_start = read.reference_start - read.query_alignment_start
         read_end = read.reference_end + read.query_length - read.query_alignment_end
         lo = bisect_left(starts, read_start - 49)
         hi = bisect_left(starts, read_end + 49)
-        if lo == hi:
+        if lo == hi or read.query_qualities is None:
+            continue
+        # A single aligned operation has the same unrolled endpoints as
+        # realign_read's read-length zone. If no edit reaches that zone the
+        # realigner would return None before computing its first score.
+        cigar = read.cigartuples
+        if (len(cigar or ()) == 1 and cigar[0][0] in (0, 7, 8) and cigar[0][1] == read.query_length
+                and not any(edit.start < read_end and edit.end > read_start for edit in edits[lo:hi])):
             continue
         left = max(0, min(read_start, edits[lo].start) - 49)
         right = min(length, max(read_end, max(edit.end for edit in edits[lo:hi])) + 49)
@@ -864,6 +902,24 @@ def _realigned_snv_columns(bam, reference, chrom, start, end, edits, targets, *,
         if span_history is not None and not span_history.accepts(read, aligned):
             continue
         bases = aligned.query_sequence.upper()
+        cigar = aligned.cigartuples
+        if len(cigar) == 1 and cigar[0][0] in (0, 7, 8) and len(bases) == cigar[0][1]:
+            # Intersect a gap-free alignment with whole target intervals.
+            # The generic path below retains the last-start rule for overlaps.
+            origin = aligned.reference_start
+            lo, hi = max(start, origin), min(end, origin + len(bases))
+            i = max(0, bisect_right(target_starts, lo) - 1)
+            while i < len(targets) and targets[i][0] < hi:
+                left, right = targets[i]
+                if i + 1 < len(targets):
+                    right = min(right, targets[i + 1][0])
+                for position in range(max(lo, left), min(hi, right)):
+                    query = position - origin
+                    moved[position].append((aligned, query, False))
+                    if bases[query] in BASES and ord(bases[query]) != ref[position-first]:
+                        alternate.add(position)
+                i += 1
+            continue
         for query, position in aligned.get_aligned_pairs():
             if position is None or not start <= position < end:
                 continue
@@ -1090,8 +1146,15 @@ def discover_indels(normal_bam: BamInput, tumor_bam: BamInput, fasta: ReferenceI
                 if (tier != ReadTier.TIER1 and not use_normal_depth) or not read.query_sequence:
                     continue
                 cigar = read.cigartuples or ()
-                gapped = any(op in (1, 2) for op, _ in cigar)
                 mapped = read.reference_start
+                if not use_normal_depth and len(cigar) == 1 and cigar[0][0] in (0, 7, 8):
+                    # Exactly one get_blocks() interval and no indel observations.
+                    left, right = max(start, mapped), min(end, mapped + cigar[0][1])
+                    if left < right:
+                        depth_changes[left - start] += 1
+                        depth_changes[right - start] -= 1
+                    continue
+                gapped = any(op in (1, 2) for op, _ in cigar)
                 if gapped:
                     bases = read.query_sequence.upper().encode()
                     mapped, cigar = normalize_input_cigar(mapped, cigar, bases, sequence, anchor)

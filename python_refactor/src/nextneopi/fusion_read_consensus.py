@@ -2,17 +2,22 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
-import re
+from typing import NamedTuple
 
-from .coding_sequence import COMPLEMENT, translate
+from .coding_sequence import CODE
+from .fusion_reference import COMPLEMENT as _REVERSE_COMPLEMENT
 
-
-_REVERSE_COMPLEMENT = {**COMPLEMENT, **str.maketrans("acgtn[]", "tgcan][")}
 _MATCH = frozenset((0, 7, 8))
 _REFERENCE = _MATCH | {2, 3}
 _QUERY = _MATCH | {1, 4, 5}
 _SPLICE = frozenset(("<", ">", "_"))
-_BASES = frozenset("ACGTN?")
+_BASES = frozenset("ACGT?")
+
+
+class ProperMatePair(NamedTuple):
+    """Indices of MATE1 and MATE2 among the proper primaries of one QNAME and HI."""
+    first: int
+    second: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +106,7 @@ def _disjoin(primary, other):
         return None
     operations = list(other.cigar if other.reverse else reversed(other.cigar))
     clip, matches = operations[:2]
-    if clip[0] not in (4, 5) or matches[0] not in _MATCH or matches[1] - trim < 10:
+    if clip[0] not in (4, 5) or matches[0] != 0 or matches[1] - trim < 10:
         return None
     operations[:2] = (clip[0], clip[1] + trim), (matches[0], matches[1] - trim)
     return replace(other, cigar=tuple(operations if other.reverse else reversed(operations)),
@@ -182,15 +187,66 @@ def _tandem_fragment(alignment, mate, points, fasta, max_tandem_length, max_brea
     return None
 
 
-def fragment_from_reads(reads, points, *, fasta=None, max_breakpoint_shift=5, max_tandem_length=100):
+def _project_segment(segment, sequence):
+    cigar = tuple(("MIDNSHP=X".index(op), size) for size, op in segment.operations)
+    query = _reverse_complement(sequence) if segment.reverse else sequence
+    return Alignment(segment.chrom, segment.start, segment.reverse, cigar, query.upper())
+
+
+def fragment_from_reads(reads, points, *, fasta=None, max_breakpoint_shift=5, max_tandem_length=100,
+                        selected_hit=None, tandem_hit=None, assigned_mate=False, readthrough_hit=None):
     """Recover the chimeric alignment, an intron split, or a discordant pair."""
-    primaries = {read.is_read1: _from_bam(read) for read in reads
-                 if not (read.is_unmapped or read.is_secondary or read.is_supplementary)
-                 and read.query_sequence and read.cigartuples}
+    pair_indices = readthrough_hit if isinstance(readthrough_hit, ProperMatePair) else None
+    if readthrough_hit is not None and pair_indices is None:
+        split, supplement, sequence, mate, mate_sequence = readthrough_hit
+        return Fragment(_project_segment(split, sequence), _project_segment(mate, mate_sequence),
+                        _project_segment(supplement, sequence))
+    if selected_hit is not None:
+        # add_chimeric_alignment stores this record's SEQ. Another HI with
+        # the same mate flag is not a source of bases for the selected hit.
+        reads = [r for r in reads if (not r.is_secondary or r.has_tag("HI"))
+                 and (r.get_tag("HI") if r.has_tag("HI") else 1) == selected_hit]
+    else:
+        reads = [r for r in reads if not r.is_secondary]
+    if pair_indices is not None:
+        proper = [r for r in reads if r.is_proper_pair and not r.is_supplementary and not r.is_unmapped
+                  and not r.mate_is_unmapped]
+        if max(pair_indices) >= len(proper):
+            return None
+        reads = [proper[i] for i in pair_indices]
+    elif assigned_mate and tandem_hit is None:
+        # An ordinary proper pair can reuse this HI without being added to
+        # the chimeric list. It must not overwrite a true discordant mate.
+        discordant = [r for r in reads if r.is_paired and not r.is_proper_pair and not r.is_supplementary]
+        if discordant:
+            reads = discordant
+    if assigned_mate and tandem_hit is None:
+        # remove_malformed_alignments counts two non-supplementary records.
+        # FREAD1 selects a split arm only in the three-record case.
+        pair = [_from_bam(r) for r in reads if not r.is_unmapped and not r.is_supplementary and r.cigartuples]
+        return Fragment(*pair) if len(pair) == 2 else None
+    primaries = {}
+    for read in reads:
+        if read.is_unmapped or read.is_supplementary or not read.cigartuples:
+            continue
+        if read.query_sequence:
+            primaries[read.is_read1] = _from_bam(read)
+    if tandem_hit is not None:
+        split, supplement, sequence, first, *recorded = tandem_hit
+        # A second proper pair may reuse the HI without producing another
+        # ITD. Prefer the physical mate that generated the local alignment.
+        mate = primaries.get(not first)
+        if recorded and recorded[0] is not None:
+            segment, bases = recorded[0]
+            mate = _project_segment(segment, bases or "")
+        return Fragment(_project_segment(split, sequence), mate,
+                        _project_segment(supplement, sequence))
     supplementary = []
     for read in reads:
         primary = primaries.get(read.is_read1)
-        if not read.is_supplementary or read.is_unmapped or read.is_secondary or primary is None:
+        if not read.is_supplementary or read.is_unmapped or primary is None:
+            continue
+        if read.is_paired and (not read.cigartuples or read.cigartuples[0 if read.is_reverse else -1][0] not in (4, 5)):
             continue
         query = primary.sequence if primary.reverse == read.is_reverse else _reverse_complement(primary.sequence)
         other = _disjoin(primary, _from_bam(read, query))
@@ -258,7 +314,8 @@ def _within_partner_genes(alignments, points, gene_bounds):
 
 
 def select_supporting_fragments(fasta, points, groups, *, gene_bounds=(None, None), distinct_genes=False,
-                                max_breakpoint_shift=5, max_tandem_length=100):
+                                max_breakpoint_shift=5, max_tandem_length=100, selected_hits=None,
+                                tandem_hits=None, assigned_mates=frozenset(), readthrough_hits=None):
     """Select support for a fixed junction from a caller-supplied BAM region.
 
     Bounds are the two partner genes' half-open intervals, in donor and acceptor
@@ -268,8 +325,15 @@ def select_supporting_fragments(fasta, points, groups, *, gene_bounds=(None, Non
     selected = {}
     for name, reads in groups.items():
         fragment = fragment_from_reads(reads, points, fasta=fasta, max_breakpoint_shift=max_breakpoint_shift,
-                                       max_tandem_length=max_tandem_length)
+                                       max_tandem_length=max_tandem_length,
+                                       selected_hit=selected_hits.get(name) if selected_hits else None,
+                                       tandem_hit=tandem_hits.get(name) if tandem_hits else None,
+                                       readthrough_hit=readthrough_hits.get(name) if readthrough_hits else None,
+                                       assigned_mate=name in assigned_mates)
         if fragment is None:
+            continue
+        if name in assigned_mates or tandem_hits and name in tandem_hits or readthrough_hits and name in readthrough_hits:
+            selected[name] = fragment
             continue
         if fragment.supplementary is not None:
             if _same_junction(fragment, points, max_breakpoint_shift):
@@ -288,33 +352,54 @@ def select_supporting_fragments(fasta, points, groups, *, gene_bounds=(None, Non
 
 
 def _observations(alignment, include_junction_clip):
+    if not alignment.sequence:
+        # Keep the physical record but never invent pileup observations
+        # (including deletions) from an omitted query sequence.
+        return
     query = 0
     position = alignment.start
-    insertion = ""
+    borrowed = 0
     for index, (op, length) in enumerate(alignment.cigar):
+        if op == 1:
+            # Arriba anchors the insertion immediately on the following base.
+            # That base is consumed even if the next operation is not a match.
+            allele = alignment.sequence[query:query + length + 1]
+            if allele:
+                yield position, allele
+            query += length + 1
+            position += 1
+            borrowed = 1
+            continue
+        if op == 5:
+            # _from_bam supplies the full query (or padding) for hard clips.
+            query += length
+            continue
+        count = max(0, length - borrowed)
         if op in _MATCH or (op == 4 and include_junction_clip and
                             index == (len(alignment.cigar) - 1 if alignment.reverse else 0)):
             if op == 4 and not alignment.reverse:
                 position -= length
-            for base in alignment.sequence[query:query + length]:
-                yield position, insertion + base
-                insertion = ""
+            for base in alignment.sequence[query:query + count]:
+                yield position, base
                 position += 1
-        elif op == 1:
-            insertion += alignment.sequence[query:query + length]
+            query += count
+        elif op == 4:
+            query += count
+            continue
         elif op == 2:
-            for coordinate in range(position, position + length):
+            for coordinate in range(position, position + count):
                 yield coordinate, "-"
+            position += count
         elif op == 3:
             yield position, ">"
-            yield position + length - 1, "<"
-            if length > 2:
+            yield position + count - 1, "<"
+            if count > 2:
                 yield position + 1, "+"
-                yield position + length - 1, "-intron"
-        if op in _QUERY:
-            query += length
-        if op in (2, 3):
-            position += length
+                yield position + count - 1, "-intron"
+            position += count
+        else:
+            continue
+        borrowed = 0
 
 
 def _winning_allele(votes, reference):
@@ -388,14 +473,26 @@ def _render_side(pileup, point, fasta):
 
 
 def _simplify(sequence, coordinates):
-    rules = ((r"\.\.\.[^|]{0,9}?\.\.\.", "..."), (r"\.\.\.___\|", "|"), (r"\|___\.\.\.", "|"),
-             (r"___\|", "...|"), (r"\|___", "|..."), ("______", "___"),
-             (r"___\.\.\.___", "___"), (r"\.\.\.___\.\.\.", "..."), (r"\.\.\.\.\.\.", "..."))
-    for pattern, replacement in rules:
-        while match := re.search(pattern, sequence):
-            start, stop = match.span()
-            sequence = sequence[:start] + replacement + sequence[stop:]
-            coordinates = coordinates[:start] + (None,) * len(replacement) + coordinates[stop:]
+    cursor = 0
+    while (first := sequence.find("...", cursor)) >= 0:
+        second = sequence.find("...", first + 3)
+        cursor = first + 3
+        if second >= 0 and second - cursor < 10 and "|" not in sequence[cursor:second]:
+            sequence = sequence[:cursor] + sequence[second + 3:]
+            coordinates = coordinates[:cursor] + coordinates[second + 3:]
+            cursor = first
+    rules = (("...___|", "|"), ("|___...", "|"), ("___|", "...|"), ("|___", "|..."),
+             ("______", "___"), ("___...___", "___"), ("...___...", "..."), ("......", "..."))
+    # Each substitution can expose a higher-priority pattern.
+    while True:
+        for pattern, replacement in rules:
+            start = sequence.find(pattern)
+            if start >= 0:
+                sequence = sequence[:start] + replacement + sequence[start + len(pattern):]
+                coordinates = coordinates[:start] + coordinates[start + len(pattern) - len(replacement):]
+                break
+        else:
+            break
     while sequence.startswith(("...", "___")):
         sequence, coordinates = sequence[3:], coordinates[3:]
     while sequence.endswith(("...", "___")):
@@ -416,12 +513,33 @@ def assemble_consensus(fasta, points, groups, *, ignored=(), max_breakpoint_shif
     return assemble_fragment_consensus(fasta, points, fragments)
 
 
-def assemble_fragment_consensus(fasta, points, fragments, *, ignored=()):
+def _junction_sequence(pieces, coordinates):
+    # After orienting the arms, a run of lowercase mismatches adjacent to
+    # either breakpoint belongs between the delimiters. A fully lowercase
+    # arm has no reference anchor and does not get a second delimiter.
+    left, right = pieces
+    a, b = coordinates
+    first, last = left.rstrip("acgt"), right.lstrip("acgt")
+    n = len(left) - len(first) if first else 0
+    m = len(right) - len(last) if last else 0
+    if n:
+        left = first + "|" + left[-n:]
+        a = a[:-n] + (None,) * (n + 1)
+    if m:
+        right = right[:m] + "|" + last
+        b = (None,) * (m + 1) + b[m:]
+    separator = "" if n and m else "|"
+    return left + separator + right, a + (None,) * len(separator) + b
+
+
+def assemble_fragment_consensus(fasta, points, fragments, *, ignored=(), first_genomic_side=0,
+                                donor_reverse=None, ordered_names=None):
     """Assemble already projected fragments, omitting any supplied duplicate names."""
     piles = [defaultdict(Counter), defaultdict(Counter)]
     split_names = set()
     mate_names = set()
     insert_sizes = Counter()
+    winning_size = 0
 
     def add(side, alignment, include_clip=False):
         if alignment is not None and alignment.chrom == points[side].chrom:
@@ -429,9 +547,12 @@ def assemble_fragment_consensus(fasta, points, fragments, *, ignored=()):
                 if position >= 0:
                     piles[side][position][allele] += 1
 
-    for name, fragment in fragments.items():
-        if name in ignored:
+    # Repeated ITD list entries add multiple pileup observations. The set
+    # of physical names reported with the consensus remains unique.
+    for name in (fragments if ordered_names is None else ordered_names):
+        if name in ignored or name not in fragments:
             continue
+        fragment = fragments[name]
         primary, mate, supplementary = fragment.primary, fragment.mate, fragment.supplementary
         if supplementary is not None:
             split_names.add(name)
@@ -446,6 +567,8 @@ def assemble_fragment_consensus(fasta, points, fragments, *, ignored=()):
             size = primary.clip(not primary.reverse) + supplementary.clip(supplementary.reverse) - len(primary.sequence)
             if size >= 0:
                 insert_sizes[size] += 1
+                if insert_sizes[size] > insert_sizes[winning_size]:
+                    winning_size = size
         else:
             used = False
             for side, point in enumerate(points):
@@ -459,7 +582,10 @@ def assemble_fragment_consensus(fasta, points, fragments, *, ignored=()):
     # The fixed report orders the points as 5' donor and 3' acceptor.
     pieces, coordinates = [], []
     for i, ((sequence, coords, _), point) in enumerate(zip(sides, points, strict=True)):
-        if (point.direction == "upstream") == (i == 0):
+        reverse = (point.direction == "upstream") == (i == 0)
+        if i == 0 and donor_reverse is not None:
+            reverse = donor_reverse
+        if reverse:
             sequence = _reverse_complement(sequence)
             coords = coords[::-1]
         if not split_names:
@@ -467,139 +593,207 @@ def assemble_fragment_consensus(fasta, points, fragments, *, ignored=()):
                                 else ("..." + sequence, (None,) * 3 + coords))
         pieces.append(sequence)
         coordinates.append(coords)
-    junction = "|"
-    size = insert_sizes.most_common(1)[0][0] if insert_sizes else 0
+    size = winning_size
     if size:
-        for i, (_, _, clipped) in enumerate(sides):
+        for i in (first_genomic_side, 1 - first_genomic_side):
+            clipped = sides[i][2]
             if len(clipped) >= size:
                 upstream = points[i].direction == "upstream"
                 junction = clipped[-size:] if upstream else clipped[:size]
-                if upstream == (i == 0):
+                if (donor_reverse if i == 0 and donor_reverse is not None else upstream == (i == 0)):
                     junction = _reverse_complement(junction)
-                junction = f"|{junction.lower()}|"
+                if i == 0:
+                    pieces[i] += junction.lower()
+                    coordinates[i] += (None,) * size
+                else:
+                    pieces[i] = junction.lower() + pieces[i]
+                    coordinates[i] = (None,) * size + coordinates[i]
                 break
-    sequence, coords = _simplify(junction.join(pieces),
-                                 coordinates[0] + (None,) * len(junction) + coordinates[1])
+    sequence, coords = _simplify(*_junction_sequence(pieces, coordinates))
     return Consensus(sequence, coords, frozenset(split_names), frozenset(mate_names))
 
 
+def _coding_intervals(transcript, *, for_phase=False):
+    """The reference can resume after a noncoding exon, the phase walk cannot."""
+    blocks = sorted(((lo, hi) for lo, hi, _ in transcript.cds if hi > lo), reverse=transcript.reverse)
+    if not transcript.exons:
+        return blocks
+    intervals = []
+    for begin, end in sorted(transcript.exons, reverse=transcript.reverse):
+        coding = [(max(begin, lo), min(end, hi)) for lo, hi in blocks if lo < end and begin < hi]
+        if coding:
+            intervals.extend(coding)
+        elif for_phase and intervals:
+            break
+    return intervals
+
+
 def _translation_bases(consensus, donor):
-    if donor.coding_bounds is None or "|" not in consensus.sequence:
-        return None
     sequence, coordinates = consensus.sequence, consensus.coordinates
+    if not donor.cds or "|" not in sequence or "...|" in sequence or "|..." in sequence:
+        return None
     left, right = sequence.index("|"), sequence.rindex("|")
     start = sequence.rfind("...", 0, left)
-    start = start + 3 if start >= 0 else 0
+    if start < 0:
+        start = 0
+    else:
+        while start < left and coordinates[start] is None:
+            start += 1
     stop = sequence.find("...", right + 1)
     stop = stop - 1 if stop >= 0 else len(sequence) - 1
-    if start >= left or stop <= right:
+    if start >= left or stop <= start:
         return None
-    coding_start, coding_end = donor.coding_bounds
-    base_indices = [i for i in range(start, stop) if sequence[i].upper() in _BASES]
-    previous_bases = 0
-    first_codon = None
-    for index in base_indices:
-        if index >= left:
-            break
-        offset = donor.offset(coordinates[index]) if coordinates[index] is not None else None
-        if offset is not None and coding_start <= offset < coding_end:
-            phase = (offset - coding_start) % 3
-            first_codon = max(0, previous_bases - (offset - coding_start), (previous_bases - phase) % 3)
-            break
-        previous_bases += 1
-    if first_codon is None:
-        return None
-    return base_indices[first_codon:], left, right
+    intervals = _coding_intervals(donor, for_phase=True)
+    # Search in transcript order. Control characters and insertions lack a
+    # genomic position and do not count when walking the phase backwards.
+    previous = 0
+    for lo, hi in intervals:
+        for i in range(start, left):
+            pos = coordinates[i]
+            if pos is None or not lo <= pos < hi:
+                continue
+            phase = previous + (hi - 1 - pos if donor.reverse else pos - lo)
+            observed = sum(x is not None for x in coordinates[start:i])
+            start += (observed - phase) % 3
+            first = intervals[0][1] - 1 if donor.reverse else intervals[0][0]
+            while start < stop:
+                pos = coordinates[start]
+                if pos is not None and (pos <= first if donor.reverse else pos >= first):
+                    break
+                start += 1
+            return start, stop, left, right
+        previous += hi - lo
+    return None
 
 
-def translate_consensus(consensus, donor):
-    """Anchor the donor phase to matching genomic positions and translate the observed junction."""
+def _triplet(codon):
+    codon = codon.upper()
+    if codon[:2] in {"GC", "GG", "CT", "CC", "CG", "TC", "AC", "GT"}:
+        return CODE[codon[:2] + "A"]
+    return CODE.get(codon, "?")
+
+
+def _peptide_frame(peptide):
+    if not peptide or peptide == "." or peptide.endswith("|"):
+        return "."
+    before, _, after = peptide.rpartition("|")
+    start, stop, tail = before.rpartition("*")
+    def known(sequence):
+        return any("A" <= aa <= "Z" for aa in sequence)
+    if stop and ("M" not in tail.upper() or known(start) and not known(tail)):
+        return "stop-codon"
+    return "in-frame" if known(tail) and known(after) else "out-of-frame"
+
+
+def _translate_junction(consensus, donor, references=(None, None)):
+    """Track the two donor/acceptor base counts through markers and codons."""
     anchored = _translation_bases(consensus, donor)
     if anchored is None:
         return None
-    indices, left, _ = anchored
-    dna = "".join(consensus.sequence[i].upper().replace("?", "N") for i in indices)
-    junction = (sum(i < left for i in indices) + 1) // 3
-    protein, termination, _ = translate(dna).partition("*")
-    return (protein, junction, bool(termination)) if len(protein) > junction else None
+    start, stop, left, right = anchored
+    peptide, codon = [], ""
+    five = three = 0
+    for i in range(start, stop):
+        base = consensus.sequence[i]
+        if base.upper() in _BASES:
+            if not codon:
+                five = three = 0
+            five += i < left
+            three += i > right
+            codon += base
+        if len(codon) == 3:
+            amino = _triplet(codon)
+            reference = references[int(i >= left)]
+            if (five != 3 and three != 3 or reference is None
+                    or reference.get(consensus.coordinates[i]) != amino):
+                amino = amino.lower()
+            peptide.append(amino)
+            codon = ""
+            if three >= 2 and amino == "*":
+                return "".join(peptide), True
+        # Evaluate both delimiter rules even on control characters.
+        donor_bar = (i == left - 1 and len(codon) <= 1) or (five == 2 and not codon)
+        acceptor_bar = right > left + 1 and ((i == right - 1 and len(codon) <= 1) or (three == 1 and not codon))
+        if (donor_bar or acceptor_bar) and (not peptide or peptide[-1] != "|"):
+            peptide.append("|")
+    return ("".join(peptide), False) if peptide else None
+
+
+def _protein_fields(peptide, stopped):
+    junction = peptide.find("|")
+    protein = peptide.replace("|", "").upper()
+    if stopped:
+        protein = protein[:-1]
+    return protein, junction if junction >= 0 else len(protein), stopped
+
+
+def translate_consensus(consensus, donor):
+    """Return the unmarked translation for consumers requiring a peptide on both sides."""
+    result = _translate_junction(consensus, donor)
+    if result is None or "|" not in result[0] or result[0].endswith("|"):
+        return None
+    return _protein_fields(*result)
 
 
 def _coding_reference(fasta, transcript):
-    if transcript is None or (bounds := transcript.coding_bounds) is None:
+    if transcript is None or not (intervals := _coding_intervals(transcript)):
         return None
-    cdna = "".join(transcript.orient(fasta.fetch(transcript.chrom, lo, hi).upper())
-                   for lo, hi in transcript.exons)
-    start, stop = bounds
-    return (cdna, start, stop) if cdna[start:start + 3] == "ATG" else None
+    low, high = intervals[0]
+    start = high - 3 if transcript.reverse else low
+    if start < 0:
+        return None
+    first = fasta.fetch(transcript.chrom, start, start + 3).upper()
+    if (_reverse_complement(first) if transcript.reverse else first) != "ATG":
+        return None
+    reference, triplet = {}, ""
+    for lo, hi in intervals:
+        bases = fasta.fetch(transcript.chrom, lo, hi).upper()
+        if transcript.reverse:
+            bases = _reverse_complement(bases)
+        for offset, base in enumerate(bases):
+            triplet += base
+            if len(triplet) == 3:
+                coordinate = hi - 1 - offset if transcript.reverse else lo + offset
+                reference[coordinate] = _triplet(triplet)
+                triplet = ""
+    return reference
 
 
-def _phase_match(reference, transcript, codons, coordinates):
-    if reference is None:
-        return False
-    cdna, coding_start, coding_stop = reference
-    for amino_acid, indices in codons:
-        if any(coordinates[i] is None for i in indices):
-            continue
-        offsets = tuple(transcript.offset(coordinates[i]) for i in indices)
-        a, b, c = offsets
-        if None not in offsets and b == a + 1 and c == a + 2 and coding_start <= a < coding_stop:
-            if (a - coding_start) % 3 == 0 and translate(cdna[a:a + 3]) == amino_acid:
-                return True
-    return False
-
+def _reference_translation(fasta, donor, acceptor, consensus):
+    left = _coding_reference(fasta, donor)
+    if left is None:
+        return None
+    right = None
+    if acceptor is not None and "|" in consensus.sequence:
+        begin = consensus.sequence.rindex("|") + 1
+        end = consensus.sequence.find("...", begin)
+        arm = consensus.coordinates[begin:end if end >= 0 else None]
+        if any(pos is not None and lo <= pos < hi
+               for lo, hi in _coding_intervals(acceptor, for_phase=True) for pos in arm):
+            right = _coding_reference(fasta, acceptor)
+    return _translate_junction(consensus, donor, (left, right))
 
 
 def consensus_protein(fasta, points, donor, acceptor, consensus):
     """Translate an assembled donor-first fusion and assign its reading frame."""
     if donor is None or donor.chrom != points[0].chrom or (points[0].direction == "upstream") != donor.reverse:
         return None
-    donor_reference = _coding_reference(fasta, donor)
-    if donor_reference is None or not consensus.split_fragments:
+    if hasattr(fasta, "references") and any(p.chrom not in fasta.references for p in points):
         return None
-    translated = translate_consensus(consensus, donor)
+    if (acceptor is not None and (acceptor.chrom != points[1].chrom
+            or (points[1].direction == "downstream") != acceptor.reverse)):
+        acceptor = None
+    translated = _reference_translation(fasta, donor, acceptor, consensus)
     if translated is None:
         return None
-    protein, junction, stop = translated
-    indices, left, right = _translation_bases(consensus, donor)
-    triples = zip(indices[0::3], indices[1::3], indices[2::3])
-    codons = tuple(zip(protein, triples))
-    frame = "out-of-frame"
-    if (acceptor is not None and acceptor.chrom == points[1].chrom
-            and (points[1].direction == "downstream") == acceptor.reverse
-            and _phase_match(donor_reference, donor, ((aa, codon) for aa, codon in codons if codon[-1] < left),
-                             consensus.coordinates)
-            and _phase_match(_coding_reference(fasta, acceptor), acceptor,
-                             ((aa, codon) for aa, codon in codons if codon[0] > right), consensus.coordinates)):
-        frame = "in-frame"
-    return protein, junction, frame, stop
+    peptide, stopped = translated
+    protein, junction, stop = _protein_fields(peptide, stopped)
+    return protein, junction, _peptide_frame(peptide), stop
 
 
 def format_consensus_peptide(fasta, donor, acceptor, consensus, result):
-    """Mark the fusion junction and distinguish amino acids absent from the reference."""
-    if result is None:
+    """Retain the original case and junction markers for the public table."""
+    if result is None or result[2] == "stop-codon":
         return "."
-    protein, junction, _, stopped = result
-    indices, left, right = _translation_bases(consensus, donor)
-    models = donor, acceptor
-    references = tuple(_coding_reference(fasta, model) for model in models)
-    peptide = []
-    codons = zip(indices[0::3], indices[1::3], indices[2::3])
-    for amino, positions in zip(protein + ("*" if stopped else ""), codons):
-        side = int(positions[-1] > right)
-        model, reference = models[side], references[side]
-        coordinate = consensus.coordinates[positions[-1]]
-        offset = model.offset(coordinate) if reference is not None and coordinate is not None else None
-        on_one_side = positions[0] > right if side else positions[-1] < left
-        same_amino = False
-        if on_one_side and offset is not None:
-            cdna, start, stop = reference
-            if start + 2 <= offset < stop and (offset - start) % 3 == 2:
-                same_amino = translate(cdna[offset - 2:offset + 1]) == amino
-        peptide.append(amino if same_amino else amino.lower())
-
-    if left != right:
-        acceptor_boundary = (sum(i < right for i in indices) + 1) // 3
-        if acceptor_boundary > junction:
-            peptide.insert(acceptor_boundary, "|")
-    peptide.insert(junction, "|")
-    return "".join(peptide)
+    translated = _reference_translation(fasta, donor, acceptor, consensus)
+    return translated[0] if translated else "."

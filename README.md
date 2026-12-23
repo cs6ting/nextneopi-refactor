@@ -2,6 +2,8 @@
 
 # Nextflow NeoEpitope predictions Pipeline
 
+[Python refactor 0.2.0 — accuracy and accelerated profiles](python_refactor/README.md)
+
 Pipeline takes fastq files from Tumor and Normal samples (WES or WGS) and optionally RNAseq from Tumor
 to predict neoepitopes.
 

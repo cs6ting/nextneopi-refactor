@@ -1,4 +1,4 @@
-import { node, table } from "/analysis-report.js";
+import { candidateTable, node, table } from "/analysis-report.js";
 
 const byId = (id) => document.getElementById(id);
 const api = "/api" + location.pathname;
@@ -14,6 +14,7 @@ const columnLabels = {
   gene: "基因或融合", peptide: "短肽序列", hla: "HLA", ic50: "IC50 (nM)", percentile: "百分位",
   vaf: "肿瘤 DNA VAF", tpm: "表达量 (TPM)", ccf: "CCF", munis_mt: "MUNIS 突变型",
   munis_wt: "MUNIS 野生型", score_diff: "MUNIS 分差",
+  hla_group: "并列组 ID", tied_hla: "同组并列 HLA", representative: "组内代表",
 };
 const roles = { tumor_DNA: "肿瘤 DNA", normal_DNA: "正常 DNA", tumor_RNA: "肿瘤 RNA" };
 let report;
@@ -52,6 +53,7 @@ function renderOverview() {
     .map(([title, value]) => tile(title, Number.isFinite(Number(value)) ? number.format(value) : value)));
   byId("original-branches").replaceChildren(...report.branches.map((entry) => {
     const details = Object.entries(entry.tables).map(([key, value]) => `${key === "filtered" ? "筛后" : "全量"} ${number.format(value.count)} 条`);
+    if (entry.hla_ties) details.push(`HLA 并列 ${number.format(entry.hla_ties.group_count)} 组`);
     const card = tile(entry.label, details.join(" · "));
     const { all, filtered } = entry.tables;
     if (all && filtered && all.count && filtered.count <= all.count) {
@@ -90,10 +92,10 @@ function renderStages() {
     host.append(tile("肿瘤 RNA", lines.join("\n")));
   }
   byId("original-trace-note").textContent = report.tasks.length
-    ? "任务记录来自原版 Nextflow 日志。"
+    ? "任务记录来自 Nextflow 日志。"
     : "阶段信息来自已保存的中间产物。该病例缺少可对应的任务日志。";
   if (report.tasks.length) {
-    byId("original-tasks").append(table("原版任务", ["任务", "状态", "耗时"],
+    byId("original-tasks").append(table("分析任务", ["任务", "状态", "耗时"],
       report.tasks.map((task) => [task.name, task.status, task.duration])));
   }
 }
@@ -119,8 +121,17 @@ async function loadCandidates() {
     const range = lengths.length ? ` · 原表短肽长度 ${Math.min(...lengths)}–${Math.max(...lengths)} aa` : "";
     count.textContent = result.rows.length ? `${label} · 第 ${result.page} 页${range}` : `${label} · 无匹配条目`;
     if (result.rows.length) {
-      tableHost.append(table("候选短肽", result.columns.map((key) => columnLabels[key]),
-        result.rows.map((row) => result.columns.map((key) => row[key] || "—"))));
+      const labels = { ...columnLabels };
+      if (entry.id.startsWith("mix-")) labels.hla = "首选 HLA";
+      const showTies = entry.hla_ties?.group_count && result.rows.some((row) => row.hla_group);
+      const columns = result.columns.filter((key) => key !== "evidence_url" &&
+        (showTies || !["hla_group", "tied_hla", "representative"].includes(key)));
+      if (showTies) {
+        const unit = entry.id.startsWith("mix-") ? "查询" : "变异位点";
+        tableHost.append(node("p", `并列按${unit}计数。组内代表取决于输入顺序，筛后表仅显示入选行。同组成员及选择顺序见汇总 JSON。`));
+      }
+      tableHost.append(candidateTable("候选短肽", columns.map((key) => labels[key] ?? key),
+        result.rows, (row) => columns.map((key) => row[key] || "—")));
     }
     prev.disabled = result.page <= 1;
     next.disabled = !result.has_more;
@@ -156,8 +167,13 @@ byId("original-print").addEventListener("click", () => window.print());
 
 get(api).then((data) => {
   report = data;
-  byId("original-title").textContent = `${report.case} 原版病例报告`;
-  byId("original-source").textContent = "直接读取该病例保存的 nextNEOpi 原版结果，保留报告和候选表的来源。";
+  byId("original-title").textContent = `${report.case} 病例报告`;
+  byId("original-source").textContent = report.comparison
+    ? "本病例已关联另一版结果。打开候选证据，查看同一病例的版本差异。"
+    : "查看已发布的分析结果，按分支检索候选短肽并核对来源。";
+  if (report.branches.some((entry) => entry.hla_ties)) {
+    byId("original-source").textContent += "汇总 JSON 保留 HLA 并列成员、候选标识与选择顺序。";
+  }
   const download = byId("original-json");
   download.href = api;
   download.download = `${report.case}-summary.json`;
@@ -170,9 +186,12 @@ get(api).then((data) => {
   }
   byId("original-report").hidden = false;
   resetKind();
+  if (["#original-overview", "#original-stages", "#original-candidates"].includes(location.hash)) {
+    byId(location.hash.slice(1)).scrollIntoView({ block: "start" });
+  }
 }).catch(() => {
   byId("original-source").textContent = "报告数据无法读取。";
   const error = byId("original-error");
-  error.textContent = "请确认原版结果目录可用后刷新页面。";
+  error.textContent = "请确认已发布的结果目录可用后刷新页面。";
   error.hidden = false;
 });

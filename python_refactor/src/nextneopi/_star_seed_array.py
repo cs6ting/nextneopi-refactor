@@ -2,6 +2,9 @@
 
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
+
+from .star_seed_search import longest_interval
 
 
 @njit(cache=True, nogil=True)
@@ -16,7 +19,7 @@ def _value(data, index, bits, origin):
 
 
 @njit(cache=True, nogil=True)
-def _region(prefix, starts, query, size, strand, suffix_count):
+def _region_flags(prefix, starts, query, size, strand, suffix_count):
     code = 0
     for i in range(size):
         code = code * 4 + int(query[i])
@@ -25,15 +28,24 @@ def _region(prefix, starts, query, size, strand, suffix_count):
     origin = 8 * (len(starts) + 1)
     low = _value(prefix, cell, bits, origin)
     if low & (np.uint64(1) << np.uint64(strand + 2)):
-        return 0, 0
+        return 0, 0, False
     base_mask = (np.uint64(1) << np.uint64(strand + 1)) - np.uint64(1)
     high = suffix_count
     if cell + 1 < starts[size]:
         high = np.int64(_value(prefix, cell + 1, bits, origin) & base_mask)
-    return np.int64(low & base_mask), high
+    marked = (low & (np.uint64(1) << np.uint64(strand + 1))) != 0
+    return np.int64(low & base_mask), high, marked
 
 
 @njit(cache=True, nogil=True)
+def _region(prefix, starts, query, size, strand, suffix_count):
+    first, last, _ = _region_flags(prefix, starts, query, size, strand, suffix_count)
+    return first, last
+
+
+# longest_interval takes this comparator as an argument. A dispatcher there
+# embeds a process-local pointer and prevents caching the entire seed search.
+@register_jitable
 def _compare(genome, suffixes, query, size, index, strand, known=0):
     flag = np.uint64(1) << np.uint64(strand)
     packed = _value(suffixes, index, strand + 1, 0)
@@ -131,7 +143,7 @@ def project_exact_hits(suffixes, genome_length, strand, first, last, width,
         start = np.int64(packed & (flag - np.uint64(1)))
         if reverse:
             start = genome_length - start - width
-        if start < 0:
+        if start < 0 or start + width > genome_length:
             continue
         lo, hi, second, end = start, start + width, -1, start + width
         if start >= offsets[-1]:
@@ -204,25 +216,22 @@ def longest_prefix(genome, suffixes, index, starts, query, strand, total):
     width = min(len(starts) - 1, len(query))
     first = last = 0
     while width > 0:
-        first, last = _region(index, starts, query, width, strand, total)
+        first, last, marked = _region_flags(index, starts, query, width, strand, total)
         if first < last:
-            break
+            # N-marked index cells include suffixes with an ambiguous base.
+            # The prefix length is not guaranteed for those suffixes.
+            if not marked and width < len(starts) - 1:
+                return width, first, last
+            if not marked and first + 1 == last:
+                _, size = _compare(genome, suffixes, query, len(query), first, strand, width)
+                return size, first, last
+            return longest_interval(_compare, genome, suffixes, query, strand, first, last, 0 if marked else width)
         width -= 1
-    if not width:
-        return 0, 0, 0
-    stop = _bound(genome, suffixes, query, len(query), strand, first, last, False)
-    best = width
-    for candidate in range(stop - 1, stop + 1):
-        if first <= candidate < last:
-            _, identity = _compare(genome, suffixes, query, len(query), candidate, strand)
-            best = max(best, identity)
-    lower = stop if best == len(query) else _bound(genome, suffixes, query, best, strand, first, last, False)
-    upper = _bound(genome, suffixes, query, best, strand, lower, last, True)
-    return best, lower, upper
+    return 0, 0, 0
 
 
 @njit(cache=True, nogil=True)
-def seed_events(genome, suffixes, index, starts, read, strand, total):
+def seed_events(genome, suffixes, index, starts, read, strand, total, sparse=1):
     result = []
     cursor = found = 0
     while cursor < len(read) and found < 10:
@@ -248,16 +257,34 @@ def seed_events(genome, suffixes, index, starts, read, strand, total):
                     continue
                 position = step * stride
                 while position + 5 < length:
-                    size, first, last = longest_prefix(genome, suffixes, index, starts, query[position:], strand, total)
-                    if not size:
+                    best, first, last = longest_prefix(genome, suffixes, index, starts, query[position:], strand, total)
+                    if sparse > 1:
+                        # Every tied offset is retained, in increasing distance
+                        # order, even when the final offset is too repetitive.
+                        ties = [(0, best, first, last)]
+                        for distance in range(1, min(sparse, length - position)):
+                            size, lo, hi = longest_prefix(genome, suffixes, index, starts,
+                                                          query[position + distance:], strand, total)
+                            extent = distance + size
+                            if extent > best:
+                                ties.clear()
+                                best = extent
+                            if extent == best:
+                                ties.append((distance, size, lo, hi))
+                        for distance, size, lo, hi in ties:
+                            original = (begin + length - position - best if backwards
+                                        else begin + position + distance)
+                            if size and hi - lo <= 10_000:
+                                result.append((original, size, lo, hi, backwards))
+                    elif best and last - first <= 10_000:
+                        original = begin + length - position - best if backwards else begin + position
+                        result.append((original, best, first, last, backwards))
+                    if not best:
                         position += 1
                         continue
-                    original = begin + length - position - size if backwards else begin + position
-                    if last - first <= 10_000:
-                        result.append((original, size, first, last, backwards))
-                    if not backwards and not position and original + size == length:
+                    if not backwards and not position and begin + best == length:
                         forward_complete = True
-                    position += size
+                    position += best
     return result
 
 @njit(cache=True, nogil=True)

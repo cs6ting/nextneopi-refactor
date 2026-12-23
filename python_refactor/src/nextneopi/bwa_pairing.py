@@ -292,7 +292,7 @@ def rescue_mate(index: FmIndex, anchor: ChainRegion, query: str, existing: Seque
 def rescue_pair(index: FmIndex, queries: tuple[str, str],
                 regions: tuple[Sequence[ChainRegion], Sequence[ChainRegion]],
                 distributions: Sequence[InsertDistribution], *, unpaired_penalty: int = 17,
-                max_anchors: int = 50, match_local=None) -> tuple[list[ChainRegion], list[ChainRegion]]:
+                max_anchors: int = 50, match_local=None, reduce_large=None) -> tuple[list[ChainRegion], list[ChainRegion]]:
     """Try mate rescue from the original high-scoring anchors for both reads."""
     first, second = regions
     working = [list(first), list(second)]
@@ -305,6 +305,11 @@ def rescue_pair(index: FmIndex, queries: tuple[str, str],
         # For opposite strands the orientation and distance are symmetric between mates.
         if needed == 1 << orientation and distributions[orientation].contains(distance):
             return working[0], working[1]
+    # A failed rescue still triggers reduction. After observing a fixed
+    # point, a second failed attempt on that exact immutable list of hits
+    # cannot change either their order or any field. Keep this per mate,
+    # and invalidate at every insertion, including a lower-ranked one.
+    stable = [False, False]
     for read, anchors in enumerate(regions):
         if not anchors:
             continue
@@ -315,13 +320,19 @@ def rescue_pair(index: FmIndex, queries: tuple[str, str],
                 break
             for rescued in _rescue_windows(index, anchor, queries[mate], working[mate], distributions, 19, needed,
                                            match_local=match_local):
+                if rescued is None and stable[mate]:
+                    continue
                 if rescued is not None:
+                    stable[mate] = False
                     score = rescued.region.score
                     position = next((i for i, hit in enumerate(working[mate]) if hit.region.score < score),
                                     len(working[mate]))
                     working[mate].insert(position, rescued)
                 if len(working[mate]) > 1:
-                    working[mate] = reduce_regions(working[mate])
+                    original = working[mate]
+                    reducer = reduce_large if len(original) >= 32 and reduce_large is not None else reduce_regions
+                    working[mate] = reducer(original)
+                    stable[mate] = working[mate] == original
     return working[0], working[1]
 
 

@@ -4,7 +4,9 @@
 """Seeded V/J alignment for the standard exome profile."""
 
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
+from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby, pairwise
@@ -20,14 +22,24 @@ def float32(x):
 
 def offset_cluster(candidates):
     """Choose the earliest highest-scoring cluster in descending offset order."""
-    groups = []
+    # A cluster spans at most three offset values. Track its mode in
+    # descending order, preferring the smaller offset at equal frequency.
+    high = previous = center = candidates[-1][0]
+    size = largest = mode_count = count = 0
     for offset, _ in reversed(candidates):
-        if not groups or groups[-1][0] - offset > 2:
-            groups.append([])
-        groups[-1].append(offset)
-    largest = max(groups, key=len)
-    occurrences = Counter(largest)
-    return min(occurrences, key=lambda offset: (-occurrences[offset], offset))
+        if high - offset > 2:
+            high = offset
+            size = mode_count = 0
+        count = count + 1 if previous == offset else 1
+        previous = offset
+        if count >= mode_count:
+            mode_count = count
+            mode = offset
+        size += 1
+        if size > largest:
+            largest = size
+            center = mode
+    return center
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,18 +51,30 @@ class _Candidate:
 
 
 def score_offsets(pairs, query_seeds, ref_length, query_begin, query_length, *, floats_left):
+    if len(pairs) < 2:
+        return None
     center = offset_cluster(pairs)
-    if sum(abs(offset - center) <= 2 for offset, _ in pairs) < 2:
+    # Pairs are already sorted by offset, then seed index.
+    lo = bisect_left(pairs, (center - 2,))
+    hi = bisect_left(pairs, (center + 3,), lo)
+    if hi - lo < 2:
         return None
     first = bisect_left(query_seeds, max(center, query_begin))
     limit = bisect_right(query_seeds, min(center + ref_length, query_length) - 5)
     offsets = [None] * (limit - first)
-    for offset, seed_index in reversed(pairs):
-        if first <= seed_index < limit and abs(offset - center) <= 2:
+    filled = 0
+    for offset, seed_index in reversed(pairs[lo:hi]):
+        if first <= seed_index < limit:
             old = offsets[seed_index - first]
+            if old is None:
+                filled += 1
             if old is None or abs(old - center) > abs(offset - center):
                 offsets[seed_index - first] = offset
 
+    # With at most one occupied position there is no flank adjustment
+    # and the score cannot exceed 1.0 (the acceptance floor is 1.5).
+    if filled < 2:
+        return None
     following = previous = None
     for i in reversed(range(len(offsets))):
         current_offset = offsets[i]
@@ -142,7 +166,10 @@ class _CandidateMapper:
                     candidates[ref].append((q - r, i))
         retained = []
         for ref_id in sorted(candidates, reverse=True):
-            pairs = sorted(candidates[ref_id])
+            pairs = candidates[ref_id]
+            if len(pairs) < 2:
+                continue
+            pairs.sort()
             if hit := score_offsets(
                 pairs,
                 query_seeds,
@@ -199,67 +226,70 @@ class Alignment:
         return "".join(f"{len(list(ops))}{op}" for op, ops in groupby(self.path))
 
 
+@lru_cache(maxsize=2048)
 def _align_band(ref, query, *, free_ref=(0, 0), free_query=(0, 0), local_end=False):
     """Align an anchored piece. Local end chooses the first positive maximum."""
     nr, nq = len(ref), len(query)
     width_ref = max(WIDTH + 1 + max(0, nr - nq), max(free_ref) + 1)
     width_query = max(WIDTH + 1 + max(0, nq - nr), max(free_query) + 1)
-    cells = {(0, 0): 0}
-    paths = {}
+    # Only the preceding score row is needed. Retain one operation per
+    # in-band cell and reconstruct free ends only along the winning path.
+    previous, current = [0] * (nq + 1), [0] * (nq + 1)
+    paths = []
     best, ultimate = 0, (0, 0)
     for r in range(nr + 1):
         largest = -(2**31)
-        for q in range(max(0, r - width_ref + 1), min(r + width_query, nq + 1)):
+        start = max(0, r - width_ref + 1)
+        stop = min(r + width_query, nq + 1)
+        row = []
+        paths.append(row)
+        for q in range(start, stop):
             if r == q == 0:
+                row.append(None)
                 continue
-            left_ref = q == 0 and r <= free_ref[0]
-            right_ref = q == nq and r > nr - free_ref[1]
-            left_query = r == 0 and q <= free_query[0]
-            right_query = r == nr and q > nq - free_query[1]
-            options = []
-            if r and q and (r - 1, q - 1) in cells:
-                step = "=" if ref[r - 1] == query[q - 1] else "X"
-                options.append((cells[r - 1, q - 1] + scoring(ref[r - 1], query[q - 1]), step, 0, 0))
-            if r and (r - 1, q) in cells:
-                options.append(
-                    (
-                        cells[r - 1, q] + (0 if left_ref or right_ref else GAP),
-                        "D",
-                        int(left_ref),
-                        int(right_ref),
-                    )
-                )
-            if q and (r, q - 1) in cells:
-                options.append(
-                    (
-                        cells[r, q - 1] + (0 if left_query or right_query else GAP),
-                        "I",
-                        int(left_query),
-                        int(right_query),
-                    )
-                )
-            score, op, left_free, right_free = max(options, key=lambda x: x[0])
-            cells[r, q] = score
-            paths[r, q] = op, left_free, right_free
+            # Diagonal always belongs to the previous band. Use strict
+            # comparisons for the existing diagonal, deletion, insertion tie order.
             if r and q:
+                score = previous[q - 1] + scoring(ref[r - 1], query[q - 1])
+                op = "=" if ref[r - 1] == query[q - 1] else "X"
+            if r and q < r - 1 + width_query:
+                free = (q == 0 and r <= free_ref[0]) or (q == nq and r > nr - free_ref[1])
+                deletion = previous[q] + (0 if free else GAP)
+                if not q or deletion > score:
+                    score, op = deletion, "D"
+            if q > start:
+                free = (r == 0 and q <= free_query[0]) or (r == nr and q > nq - free_query[1])
+                insertion = current[q - 1] + (0 if free else GAP)
+                if not r or insertion > score:
+                    score, op = insertion, "I"
+            current[q] = score
+            row.append(op)
+            if r and q and score > largest:
+                largest = score
                 if score > best:
                     best, ultimate = score, (r, q)
-                largest = max(largest, score)
+        previous, current = current, previous
         if local_end and r and largest - (r - 1) * 5 < -1000:
             break
 
     r, q = ultimate if local_end else (nr, nq)
     r0 = q0 = 0
     r1, q1 = r, q
-    best = cells[r, q]
+    if not local_end:
+        best = previous[nq]
     result = []
     while r or q:
-        op, left_free, right_free = paths[r, q]
+        op = paths[r][q - max(0, r - width_ref + 1)]
+        left_free = right_free = False
         if op == "D":
+            left_free = q == 0 and r <= free_ref[0]
+            right_free = q == nq and r > nr - free_ref[1]
             r -= 1
             r0 += left_free
             r1 -= right_free
         elif op == "I":
+            left_free = r == 0 and q <= free_query[0]
+            right_free = r == nr and q > nq - free_query[1]
             q -= 1
             q0 += left_free
             q1 -= right_free
@@ -271,9 +301,30 @@ def _align_band(ref, query, *, free_ref=(0, 0), free_query=(0, 0), local_end=Fal
     return Alignment(r0, r1, q0, q1, "".join(reversed(result)), best)
 
 
+_selected_band = ContextVar("selected_alignment_band", default=None)
+
+
+@lru_cache(maxsize=1)
+def _compiled_band():
+    from .immune_band_fast import make_align_band
+
+    return make_align_band(_align_band)
+
+
+@contextmanager
+def accelerated_bands():
+    """Use the compiled recurrence solely in the caller's alignment context."""
+    token = _selected_band.set(_compiled_band())
+    try:
+        yield
+    finally:
+        _selected_band.reset(token)
+
+
 def _align_piece(ref, query, rs, re, qs, qe, *, added=(), semifloating=""):
+    band = _selected_band.get() or _align_band
     if semifloating == "left":
-        part = _align_band(ref[rs:re][::-1], query[qs:qe][::-1], local_end=True)
+        part = band(ref[rs:re][::-1], query[qs:qe][::-1], local_end=True)
         return Alignment(re - part.r1, re - part.r0, qe - part.q1, qe - part.q0, part.path[::-1], part.score)
     options = {}
     if added:
@@ -281,7 +332,7 @@ def _align_piece(ref, query, rs, re, qs, qe, *, added=(), semifloating=""):
         options.update(
             free_ref=(a, 0) if side == "left" else (0, a), free_query=(b, 0) if side == "left" else (0, b)
         )
-    part = _align_band(ref[rs:re], query[qs:qe], local_end=semifloating == "right", **options)
+    part = band(ref[rs:re], query[qs:qe], local_end=semifloating == "right", **options)
     return Alignment(rs + part.r0, rs + part.r1, qs + part.q0, qs + part.q1, part.path, part.score)
 
 
@@ -440,12 +491,19 @@ class SeededDnaJunctionValidator:
             kind: _CandidateMapper(tuple(segment.sequence for segment in self.segments[kind]), kind)
             for kind in self.segments
         }
+        self._sampled_hits = lru_cache(maxsize=256)(self._align_sampled)
         self.joining_by_chain = defaultdict(set)
         for index, segment in enumerate(self.segments["J"]):
             self.joining_by_chain[segment.chain].add(index)
 
     def _align(self, kind, target, start, random, allowed=None):
         positions = mapper_seed_positions(target, start, random, 4, 10 if kind == "V" else 8)
+        # Consume the seed stream even on a cache hit. Each validator owns
+        # one fixed reference. Share immutable results, never a caller's list.
+        scope = None if allowed is None else frozenset(allowed)
+        return list(self._sampled_hits(kind, target, start, tuple(positions), scope))
+
+    def _align_sampled(self, kind, target, start, positions, allowed):
         candidates = self.mappers[kind].map(target, positions, start, allowed)
         alignments = [
             (
@@ -462,12 +520,12 @@ class SeededDnaJunctionValidator:
         ]
         alignments.sort(key=lambda hit: -hit[1].score)
         if not alignments:
-            return []
+            return ()
         relative = float32(0.70 if kind == "V" else 0.97)
         floor = max(60, alignments[0][1].score * relative)
         if len(alignments) > 7:
             floor = max(floor, alignments[6][1].score)
-        return [hit for hit in alignments if hit[1].score >= floor]
+        return tuple(hit for hit in alignments if hit[1].score >= floor)
 
     def _orientation_hits(self, target, random):
         variable = self._align("V", target, 0, random)
@@ -500,6 +558,15 @@ class SeededDnaJunctionValidator:
                                   hit.q1 - right - start, hit.path[left:end], hit.score - 5 * (left + right))
             clipped.append((segment, projected))
         return sorted(clipped, key=lambda item: -item[1].score)
+
+    def supports_variable(self, sequence: str, chain: str) -> bool:
+        """An unmerged mate may carry V support upstream of the observed junction."""
+        random = Well19937c(merged_read_seed(sequence))
+        for target in (sequence, sequence.translate(REVERSAL)[::-1]):
+            variable, _ = self._orientation_hits(target, random)
+            if any(segment.chain == chain for segment, _ in variable):
+                return True
+        return False
 
     def supports(self, sequence: str, chain: str, cdr3: str) -> bool:
         random = Well19937c(merged_read_seed(sequence))

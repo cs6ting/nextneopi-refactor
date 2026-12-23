@@ -1,11 +1,13 @@
 """Loopback web console and JSON API for a server-selected workflow config."""
 
 import argparse
+import csv
+import fcntl
+import json
+import sqlite3
 from collections import Counter
 from concurrent.futures import Future, ProcessPoolExecutor
-import csv
 from dataclasses import dataclass
-import fcntl
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from multiprocessing import get_context
@@ -19,27 +21,52 @@ from uuid import uuid4
 
 from yaml import YAMLError
 
+from .agent_effect import agent_effect
 from .application import encode_json, read_json, resume_run, start_run, time_now
 from .backends import PydraLocalBackend
+from .blind_review import blind_csv, blind_review
 from .config import IDENTIFIER, load_config
+from .evidence_assistant import MAX_QUESTION, answer
+from .evidence_tables import revision
+from .mlx_agent import MLXModel
 from .models import ExecutionPlan
+from .orchestration import Orchestration, RevisionConflict
+from .orchestration import available as orchestration_available
 from .original_report import OriginalReport
 from .pdf_report import analysis_pdf
+from .research import DATA as RESEARCH_DATA, research, research_csv
 from .upstream_upload import prepare_upload
+from .web_evidence import demo_evidence, published_evidence
 from .web_inputs import UploadError, receive_upload, stage_example
 from .web_trace import case_trace
+from .workbench import library, preview
+from .workbench_sessions import ReviewDesk
 from .workflows import build_plan
-
 
 UI = Path(__file__).with_name("web_ui")
 USER_PAGE = ("analysis.html", "text/html; charset=utf-8")
 ASSETS = {
     "/": USER_PAGE,
+    "/reports": USER_PAGE,
+    "/workbench": ("workbench.html", "text/html; charset=utf-8"),
+    "/workbench-entry.js": ("workbench-entry.js", "text/javascript; charset=utf-8"),
+    "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
+    "/workbench-results.js": ("workbench-results.js", "text/javascript; charset=utf-8"),
+    "/review-panels.js": ("review-panels.js", "text/javascript; charset=utf-8"),
+    "/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
     "/single": USER_PAGE,
     "/paired": USER_PAGE,
+    "/orchestration": ("orchestration.html", "text/html; charset=utf-8"),
+    "/orchestration.js": ("orchestration.js", "text/javascript; charset=utf-8"),
+    "/workflow-map.js": ("workflow-map.js", "text/javascript; charset=utf-8"),
+    "/blind-review.js": ("blind-review.js", "text/javascript; charset=utf-8"),
+    "/blind-review.css": ("blind-review.css", "text/css; charset=utf-8"),
+    "/orchestration.css": ("orchestration.css", "text/css; charset=utf-8"),
     "/inputs": ("inputs.html", "text/html; charset=utf-8"),
     "/inputs.js": ("inputs.js", "text/javascript; charset=utf-8"),
     "/original.js": ("original.js", "text/javascript; charset=utf-8"),
+    "/evidence.js": ("evidence.js", "text/javascript; charset=utf-8"),
+    "/evidence.css": ("evidence.css", "text/css; charset=utf-8"),
     "/analysis.css": ("analysis.css", "text/css; charset=utf-8"),
     "/analysis.js": ("analysis.js", "text/javascript; charset=utf-8"),
     "/analysis-report.js": ("analysis-report.js", "text/javascript; charset=utf-8"),
@@ -109,7 +136,10 @@ class PendingRun:
 
 class RunService:
     def __init__(self, plan: ExecutionPlan, executor: ProcessPoolExecutor, max_upload_gib: int = 8,
-                 showcase: ExecutionPlan | None = None, original: OriginalReport | None = None):
+                 showcase: ExecutionPlan | None = None, original: OriginalReport | None = None,
+                 *, reports: tuple[OriginalReport, ...] = (), comparisons: tuple[OriginalReport, ...] = (),
+                 ollama_model: str | None = None, preview_only: bool = False, mlx_model: MLXModel | None = None,
+                 codex_review: bool = False):
         self.plan = plan
         self.examples = {"basic": plan}
         if showcase is not None:
@@ -118,7 +148,18 @@ class RunService:
         self.task_names = {step.name for step in plan.steps}
         self.executor = executor
         self.max_upload_gib = max_upload_gib
-        self.original = original
+        if original is not None:
+            reports = (original, *reports)
+        self.reports = {report.case: report for report in reports}
+        self.comparisons = {report.case: report for report in comparisons}
+        if len(reports) != len(self.reports) or not self.comparisons.keys() <= self.reports.keys():
+            raise ValueError("病例编号重复或对照病例未登记。")
+        self.preview_only = preview_only
+        self.ollama_model = None if preview_only else ollama_model
+        # Keep preview IDs and writes separate, including attempts to close a non-demo plan.
+        root = self.output / ".preview" if preview_only else self.output
+        self.orchestration = Orchestration(root, mlx_model or self.ollama_model)
+        self.desk = ReviewDesk(self.output / ".preview", live=preview_only and codex_review)
         self.lock = Lock()
         self.pending: PendingRun | None = None
         self.errors: dict[str, dict] = {}
@@ -146,13 +187,17 @@ class RunService:
                     "total": profile.total, "kept": profile.kept,
                 })
             examples.append({"id": name, "title": titles[name], "cases": cases})
+        reports = [{"case": item.case, "url": item.url, "comparison": item.case in self.comparisons}
+                   for item in self.reports.values()]
         return {
             "workflow": config.workflow, "mode": "demo", "backend": "pydra-local",
+            "preview_only": self.preview_only,
+            "agent_model": str(self.orchestration.model) if self.orchestration.model else None,
             "config": config.source.name, "manifest": config.manifest.name,
             "recipe_version": self.plan.recipe_version, "workers": config.workers,
             "tasks_per_case": len(self.plan.steps),
             "cases": [case.case_id for case in config.cases], "examples": examples, "max_upload_gib": self.max_upload_gib,
-            "original_report": {"case": self.original.case, "url": self.original.url} if self.original else None,
+            "original_report": reports[0] if reports else None, "original_reports": reports,
         }
 
     def run_dir(self, run_id: str) -> Path:
@@ -278,11 +323,56 @@ class RunService:
                     continue
                 predictors = read_json(path).get("payload", {}).get("candidates", [])
                 sources = {row["id"]: row for row in predictors}
-                for row in case["result"]["candidates"]:
+                for number, row in enumerate(case["result"]["candidates"], 1):
+                    row["evidence_url"] = f"/api/runs/{run_id}/evidence/{published}/{case['case_id']}/{number}"
                     source = sources.get(row["id"])
                     if source:
                         row.update(variant_id=source["variant_id"], phase_group=source["phase_group"], rank=source["rank"])
         return run
+
+    def evidence(self, path: str) -> dict:
+        parts = path.split("/")
+        missing = APIError(HTTPStatus.NOT_FOUND, "找不到该候选记录。")
+        if len(parts) not in (8, 9) or parts[:2] != ["", "api"] or parts[4] != "evidence":
+            raise missing
+        if not parts[-1].isascii() or not parts[-1].isdecimal() or len(parts[-1]) > 10 or int(parts[-1]) < 1:
+            raise missing
+        number = int(parts[-1])
+        if parts[2] == "original" and len(parts) == 9:
+            report = self.reports.get(parts[3])
+            branch, kind, token = parts[5:8]
+            if report is None or kind not in report.tables.get(branch, {}):
+                raise missing
+            other = self.comparisons.get(report.case)
+            stale = APIError(HTTPStatus.CONFLICT, "报告表格已更新，请刷新页面后重新选择候选。")
+            if token != revision(branch, report, other):
+                raise stale
+            try:
+                data = published_evidence(report, branch, kind, number, other)
+            except IndexError:
+                raise missing from None
+            if token != revision(branch, report, other):
+                raise stale
+        elif parts[2] == "runs" and len(parts) == 8:
+            run_id, _, attempt, case = parts[3:7]
+            if not IDENTIFIER.fullmatch(case):
+                raise missing
+            run = self.report(run_id, case, attempt)
+            result = run["cases"][0]["result"] if run["cases"] else None
+            if not result or number > len(result["candidates"]):
+                raise missing
+            tasks = {}
+            for name in ("mutect2", "varscan2", "consensus", "annotate", "phase"):
+                try:
+                    record = self.task_artifact(run_id, attempt, case, name)
+                except APIError:
+                    continue
+                tasks[name] = read_json(record).get("payload", {})
+            data = demo_evidence(case, str(run["attempt"]), result["candidates"][number - 1], tasks,
+                                 result["filtered_count"])
+        else:
+            raise missing
+        return {**data, "assistant": "llm" if self.ollama_model else "rules"}
 
     def submission_for(self, status: dict) -> dict:
         if "submission" in status:
@@ -504,6 +594,20 @@ class WebHandler(BaseHTTPRequestHandler):
                 upload = path in UPLOAD_PATHS or path == UPSTREAM_PREPARE
                 if self.headers.get("Transfer-Encoding"):
                     raise APIError(HTTPStatus.BAD_REQUEST, "请求必须提供确定的内容长度。")
+                if path == "/api/desk" or path.startswith("/api/desk/"):
+                    self.desk_request(path)
+                    return
+                if path == "/api/orchestration" or path.startswith("/api/orchestration/"):
+                    self.orchestration_request(path)
+                    return
+                if path.startswith("/api/") and "/evidence/" in path and path.endswith("/ask"):
+                    question = self.question()
+                    service = self.server.service
+                    data = service.evidence(path.removesuffix("/ask"))
+                    self.send_json(answer(data, question, service.ollama_model))
+                    return
+                if self.server.service.preview_only:
+                    raise APIError(HTTPStatus.FORBIDDEN, "当前为预览模式，已关闭任务提交、上传和续跑。")
                 if not upload and self.headers.get("Content-Length", "0") != "0":
                     raise APIError(HTTPStatus.BAD_REQUEST, "此接口只接受空请求体。")
                 self.post(path)
@@ -511,27 +615,155 @@ class WebHandler(BaseHTTPRequestHandler):
                 self.get(path, address.query)
         except APIError as exc:
             self.send_json({"error": str(exc)}, exc.status)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, csv.Error, sqlite3.Error) as exc:
             self.log_error("%s", exc)
             self.send_json({"error": "服务暂时无法读取或执行该运行。"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
+    def desk_request(self, path: str) -> None:
+        desk = self.server.service.desk
+        segments = path.split("/")[3:]
+        try:
+            if self.command == "GET":
+                if not segments:
+                    return self.send_json({"live": desk.live, "recent": desk.recent(),
+                                           "available": orchestration_available()})
+                if segments == ["library"]:
+                    return self.send_json(library())
+                if len(segments) == 1:
+                    return self.send_json(desk.read(segments[0]))
+            elif self.headers.get("X-Review-Desk") == "1":
+                if not orchestration_available():
+                    raise APIError(HTTPStatus.SERVICE_UNAVAILABLE, "本机未安装 LangGraph 扩展。")
+                body = self.orchestration_body()
+                if segments == ["preview"] and set(body) == {"goal", "scope"}:
+                    return self.send_json(preview(body["goal"], body["scope"]))
+                if not segments:
+                    return self.send_json(desk.create(body), HTTPStatus.ACCEPTED)
+                if len(segments) == 2 and not body and segments[1] in {"pause", "resume"}:
+                    return self.send_json(desk.act(*segments))
+        except FileNotFoundError:
+            raise APIError(HTTPStatus.NOT_FOUND, "找不到这条本地任务。") from None
+        except ValueError as error:
+            raise APIError(HTTPStatus.BAD_REQUEST, str(error)) from None
+        raise APIError(HTTPStatus.NOT_FOUND, "无效的复核操作。")
+
+    def orchestration_request(self, path: str) -> None:
+        service = self.server.service.orchestration
+        parts = path.split("/")[3:]
+        if self.command == "GET" and not parts:
+            self.send_json({**service.catalog(), "preview_only": self.server.service.preview_only})
+            return
+        if not orchestration_available():
+            raise APIError(HTTPStatus.SERVICE_UNAVAILABLE, "尚未安装本地 orchestration 扩展。")
+        try:
+            if self.command == "GET" and len(parts) == 1:
+                self.send_json(service.detail(parts[0]))
+            elif self.command == "POST" and not parts:
+                self.send_json(service.create(self.orchestration_body()), HTTPStatus.CREATED)
+            elif self.command == "POST" and len(parts) == 2:
+                self.send_json(service.advance(parts[0], parts[1], self.orchestration_body()))
+            else:
+                raise APIError(HTTPStatus.NOT_FOUND, "找不到该编排接口。")
+        except RevisionConflict as exc:
+            raise APIError(HTTPStatus.CONFLICT, str(exc)) from None
+        except LookupError:
+            raise APIError(HTTPStatus.NOT_FOUND, "找不到该编排记录或操作。") from None
+        except ValueError as exc:
+            raise APIError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+
+    def orchestration_body(self) -> dict:
+        if self.headers.get_content_type() != "application/json":
+            raise APIError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "请提交 JSON 格式的编排请求。")
+        lengths = self.headers.get_all("Content-Length", [])
+        if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                or len(lengths[0]) > 7 or not 0 < int(lengths[0]) <= 512 * 1024 + 1024):
+            raise APIError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "请提交不超过 512 KiB 的证据文件。")
+
+        def unique_keys(items):
+            result = dict(items)
+            if len(result) != len(items):
+                raise ValueError("重复字段")
+            return result
+
+        try:
+            body = json.loads(self.rfile.read(int(lengths[0])).decode("utf-8"), object_pairs_hook=unique_keys)
+            if type(body) is not dict:
+                raise ValueError
+            if self.server.service.preview_only and (body.get("demo") is False or "evidence" in body):
+                raise APIError(HTTPStatus.FORBIDDEN, "预览模式仅允许使用内置演示证据。")
+            json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            return body
+        except (ValueError, RecursionError):
+            raise APIError(HTTPStatus.BAD_REQUEST, "无效的 JSON，请检查字段是否重复、数值和编码是否正确。") from None
+
+    def question(self) -> str:
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_content_type() != "application/json":
+            raise APIError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "请输入 JSON 格式的问题。")
+        if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                or len(lengths[0]) > 6 or not 0 < int(lengths[0]) <= 4096):
+            raise APIError(HTTPStatus.BAD_REQUEST, "问题请求长度无效。")
+        try:
+            body = json.loads(self.rfile.read(int(lengths[0])).decode("utf-8"))
+            text = body.get("question") if type(body) is dict and len(body) == 1 else None
+            if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_QUESTION:
+                raise ValueError
+            text.encode("utf-8")
+            return text.strip()
+        except (ValueError, RecursionError):
+            raise APIError(HTTPStatus.BAD_REQUEST, f"请输入 1 至 {MAX_QUESTION} 个字符的问题。") from None
+
     def get(self, path: str, query: str = "") -> None:
         service = self.server.service
+        local_review = (RESEARCH_DATA / "validation.json").is_file()
+        if (path == "/" and service.preview_only and "run" not in parse_qs(query)) or (
+            path == "/orchestration" and parse_qs(query).get("view") == ["effect"]
+        ):
+            path = "/workbench" if local_review else "/"
+        if not local_review and (path == "/workbench" or path.startswith(("/api/desk", "/api/research"))):
+            raise APIError(HTTPStatus.NOT_FOUND, "当前安装未包含本地验收档案。")
         segments = path.split("/")
         attempts = parse_qs(query, keep_blank_values=True).get("attempt", [])
         attempt = attempts[0] if attempts else None
         if path in ASSETS:
             name, mime = ASSETS[path]
             self.send_content(HTTPStatus.OK, (UI / name).read_bytes(), mime)
-        elif service.original and path == service.original.url:
+        elif segments[:3] == ["", "api", "desk"]:
+            self.desk_request(path)
+        elif segments[:3] == ["", "api", "orchestration"]:
+            self.orchestration_request(path)
+        elif path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.end_headers()
+        elif len(segments) == 3 and segments[1] == "original" and segments[2] in service.reports:
             self.send_content(HTTPStatus.OK, (UI / "original.html").read_bytes(), "text/html; charset=utf-8")
-        elif service.original and path == f"/api{service.original.url}":
-            self.send_json(service.original.summary)
-        elif service.original and segments[1:5] == ["api", "original", service.original.case, "tables"]:
-            self.original_table(service.original, segments[5:], query)
+        elif len(segments) > 4 and segments[4] == "evidence":
+            self.send_json(service.evidence(path))
+        elif len(segments) >= 4 and segments[1:3] == ["api", "original"] and segments[3] in service.reports:
+            report = service.reports[segments[3]]
+            if len(segments) == 4:
+                self.send_json({**report.summary, "comparison": report.case in service.comparisons})
+            elif segments[4] == "tables":
+                self.original_table(report, segments[5:], query)
+            else:
+                raise APIError(HTTPStatus.NOT_FOUND, "找不到该病例接口。")
         elif len(segments) == 4 and segments[1] == "examples" and all(IDENTIFIER.fullmatch(value) for value in segments[2:]):
             name, mime = USER_PAGE
             self.send_content(HTTPStatus.OK, (UI / name).read_bytes(), mime)
+        elif path == "/api/blind-review":
+            self.send_json(blind_review())
+        elif path == "/api/agent-effect":
+            self.send_json(agent_effect())
+        elif path == "/api/blind-review/export.csv":
+            self.send_content(HTTPStatus.OK, blind_csv(), "text/csv; charset=utf-8", **{
+                "Content-Disposition": 'attachment; filename="blind-review-67.csv"',
+            })
+        elif path == "/api/research":
+            self.send_json(research())
+        elif path == "/api/research/export.csv":
+            self.send_content(HTTPStatus.OK, research_csv(), "text/csv; charset=utf-8", **{
+                "Content-Disposition": 'attachment; filename="research-67.csv"',
+            })
         elif path == "/api/workflow":
             self.send_json(service.workflow())
         elif path == "/api/runs":
@@ -596,7 +828,9 @@ class WebHandler(BaseHTTPRequestHandler):
         number = options.get("page", ["1"])[0]
         if len(term) > 100 or not number.isascii() or not number.isdecimal() or len(number) > 7 or int(number) == 0:
             raise APIError(HTTPStatus.BAD_REQUEST, "搜索词或页码无效。")
-        self.send_json(original.page(file, term, int(number)))
+        token = revision(branch, original, self.server.service.comparisons.get(original.case))
+        prefix = f"/api{original.url}/evidence/{branch}/{kind}/{token}"
+        self.send_json(original.page(file, term, int(number), evidence_prefix=prefix))
 
     def post(self, path: str) -> None:
         segments = path.split("/")
@@ -679,19 +913,40 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="启动 nextNEOpi 本地 Web 控制台")
     parser.add_argument("--config", type=Path, default=Path("examples/demo.yaml"))
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--codex-review", action="store_true", help="预览模式允许主动发起 Codex 匿名历史复评")
+    parser.add_argument("--preview-only", action="store_true", help="关闭计算、上传、Ollama 和外部证据导入，可显式启用本地 MLX")
     parser.add_argument("--max-upload-gib", type=int, default=8)
-    parser.add_argument("--original-results", type=Path, help="已经完成的 nextNEOpi 原版输出根目录")
-    parser.add_argument("--original-case", help="在页面展示的一个原版病例编号")
+    parser.add_argument("--original-results", type=Path, help="nextNEOpi 已发布结果根目录")
+    parser.add_argument("--original-case", action="append", default=[], help="展示的病例编号，可重复指定")
+    parser.add_argument("--compare-results", type=Path, help="相同病例的另一版结果根目录")
+    parser.add_argument("--ollama-model", help="用本机 Ollama 模型辅助编排、复核和证据问答，默认走本地规则")
+    parser.add_argument("--mlx-model", type=Path, help="用本机 MLX 模型目录辅助编排与复核")
+    parser.add_argument("--mlx-python", type=Path, help="已安装 mlx-lm 的本地 Python 解释器")
     args = parser.parse_args(argv)
+    if args.codex_review and (not args.preview_only or args.mlx_model or args.ollama_model):
+        parser.error("Codex 历史复核仅允许在未启用其他模型的预览模式下使用。")
     if not 0 <= args.port <= 65535:
         parser.error("--port 应为 0 至 65535 的整数")
     if args.max_upload_gib < 1:
         parser.error("--max-upload-gib 必须为正整数")
     if bool(args.original_results) != bool(args.original_case):
         parser.error("--original-results 和 --original-case 需要同时指定")
+    if args.compare_results and not args.original_results:
+        parser.error("--compare-results 需要同时指定已发布结果")
+    if args.compare_results and args.compare_results.resolve() == args.original_results.resolve():
+        parser.error("对照目录与当前目录相同")
+    if args.ollama_model is not None and (not args.ollama_model.strip() or "cloud" in args.ollama_model.casefold()):
+        parser.error("请指定本机安装的非云端模型")
+    if args.mlx_model and args.ollama_model:
+        parser.error("请选择一个本地模型后端。")
+    if bool(args.mlx_python) != bool(args.mlx_model):
+        parser.error("--mlx-model 与 --mlx-python 需同时指定")
     try:
+        mlx = MLXModel.from_local(args.mlx_model, args.mlx_python) if args.mlx_model else None
         plan = build_plan(load_config(args.config))
-        original = OriginalReport(args.original_results.resolve(), args.original_case) if args.original_results else None
+        reports = tuple(OriginalReport(args.original_results.resolve(), case) for case in args.original_case)
+        comparisons = tuple(OriginalReport(args.compare_results.resolve(), case)
+                            for case in args.original_case if args.compare_results)
         showcase = None
         showcase_path = plan.config.source.with_name("showcase.yaml")
         if plan.config.source.name == "demo.yaml" and showcase_path.is_file():
@@ -702,7 +957,10 @@ def main(argv: list[str] | None = None) -> int:
         with ProcessPoolExecutor(
             max_workers=1, mp_context=get_context("spawn"), initializer=signal, initargs=(SIGINT, SIG_IGN),
         ) as executor:
-            with WebServer(args.port, RunService(plan, executor, args.max_upload_gib, showcase, original)) as server:
+            service = RunService(plan, executor, args.max_upload_gib, showcase, reports=reports,
+                                 comparisons=comparisons, ollama_model=args.ollama_model, preview_only=args.preview_only,
+                                 mlx_model=mlx, codex_review=args.codex_review)
+            with WebServer(args.port, service) as server:
                 print(f"nextNEOpi 控制台 http://127.0.0.1:{server.server_port}", flush=True)
                 server.serve_forever()
     except KeyboardInterrupt:

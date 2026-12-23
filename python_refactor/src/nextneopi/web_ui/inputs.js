@@ -141,10 +141,18 @@ form.addEventListener("submit", async (event) => {
   }
 });
 
+byId("prepare-button").disabled = true;
 fetch("/api/workflow").then((reply) => reply.json()).then((data) => {
-  if (data.original_report) {
+  if (data.preview_only) {
+    form.hidden = true;
+    byId("input-title").nextElementSibling.textContent = "本地预览已关闭文件上传。可从分析入口查看合成记录和流程编排。";
+  } else if (data.workflow) {
+    byId("prepare-button").disabled = false;
+  }
+  const published = data.original_reports?.[0] ?? data.original_report;
+  if (published) {
     const link = byId("original-report-link");
-    link.href = data.original_report.url;
+    link.href = data.original_reports?.length > 1 ? "/#original-reports" : published.url;
     link.hidden = false;
   }
   maximum = data.max_upload_gib;

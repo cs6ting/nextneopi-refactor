@@ -9,7 +9,10 @@ import re
 from pysam import AlignedSegment, qualitystring_to_array
 
 
-_REVERSE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+# Mapping treats all non-ACGT bases as uncalled. BAM retains IUPAC codes,
+# including their complementary forms when the alignment is reversed.
+_REVERSE = str.maketrans("ACGTNRYKMSWBDVHacgtnrykmswbdvh", "TGCANYRMKSWVHBDtgcanyrmkswvhbd")
+_QUERY_BASES = bytes(base if base in b"ACGT" else ord("N") for base in bytes(range(256)).upper())
 _REVERSE_BYTES = bytes.maketrans(b"ACGTNacgtn", b"TGCANtgcan")
 _BASE_CODES = {base: n % 4 for n, base in enumerate(b"ACGTacgt")}
 _GENOME_CODES = bytes(_BASE_CODES.get(base, 4) for base in range(256))
@@ -395,7 +398,18 @@ def _standalone_transcript_score(index, hit, row, edit_distance):
     return aligned - ambiguous - 2 * mismatches + gap_score + _genomic_span_penalty(max(1, start - hit.start)), mismatches
 
 
-def _alignment_row(index, header, name, read, hit, mate, side, *, supplementary=False, standard_chimeric=False):
+def _search_bases(read):
+    return read.sequence.encode("ascii").translate(_QUERY_BASES)
+
+
+def _failed_qc(first):
+    # FASTQ input in ReadAlignChunk::processChunks copies the first header
+    # to both mates, including the Illumina filter in its second field.
+    return (first.comment or "").lstrip()[1:4] == ":Y:"
+
+
+def _alignment_row(index, header, name, read, hit, mate, side, *, supplementary=False, standard_chimeric=False,
+                   first_read=None, with_tags=True):
     row = AlignedSegment(header)
     row.query_name = name
     flag = (1 | (0x40 if side == 0 else 0x80)) if side is not None else 0
@@ -416,13 +430,15 @@ def _alignment_row(index, header, name, read, hit, mate, side, *, supplementary=
         row.reference_id, row.reference_start = mate.contig, mate.start
     if supplementary:
         flag |= 0x800
-    if (read.comment or "").split(":")[1:2] == ["Y"]:
+    if _failed_qc(read if first_read is None else first_read):
         flag |= 0x200
     row.flag = flag
     reverse = hit is not None and hit.reverse
     row.query_sequence = read.sequence.translate(_REVERSE)[::-1] if reverse else read.sequence
     if read.quality is not None:
         row.query_qualities = qualitystring_to_array(read.quality[::-1] if reverse else read.quality)
+    if not with_tags:
+        return row
     if hit is not None:
         aligned = sum(length for operation, length in hit.cigar if operation in (0, 7, 8))
         edits = alignment_edit_distance(index, hit, row.query_sequence)
@@ -478,7 +494,7 @@ def _paired_legacy_chimera(index, reads, placements, minimum, mismatch_limit, ga
     if not 1 < len(mates) <= 10 or any(
             len(h.blocks) != 1 or h.mismatches or h.clip_left or h.clip_right or h.gap_cost for h in mates):
         return None
-    sequence = tuple(read.sequence.encode("ascii") for read in reads)
+    sequence = tuple(_search_bases(read) for read in reads)
     windows = index.alignment_windows(sequence)
 
     def resolve(index, read, mate, ranked):
@@ -727,9 +743,10 @@ def _aligned_ambiguous_bases(index, row):
 
 
 def _write_exact_paired_legacy_chimera(index, header, name, reads, side, mate, chain, supplementary, pair_score=None, supplementary_score=None):
-    leader = _alignment_row(index, header, name, reads[side], chain, mate, side)
-    other = _alignment_row(index, header, name, reads[1 - side], mate, chain, 1 - side)
-    extra = _alignment_row(index, header, name, reads[side], supplementary, mate, side, supplementary=True)
+    leader = _alignment_row(index, header, name, reads[side], chain, mate, side, first_read=reads[0])
+    other = _alignment_row(index, header, name, reads[1 - side], mate, chain, 1 - side, first_read=reads[0])
+    extra = _alignment_row(index, header, name, reads[side], supplementary, mate, side,
+                           supplementary=True, first_read=reads[0])
     forward, reverse = (mate, chain) if chain.reverse else (chain, mate)
     span = reverse.end - forward.start
     if pair_score is None:
@@ -764,7 +781,7 @@ def fallback_records(index, header, name, reads, placements, *, chimeric, minimu
             # In the legacy two-segment path, a split on one read of a pair
             # must join the mapped mate in one of the two reference segments.
             require_mate_support = mate is not None and scoring is not None and scoring.max_segments == 2
-            sequence = read.sequence.encode("ascii")
+            sequence = _search_bases(read)
             if len(sequence) < 2 * minimum:
                 continue
             search = _prepare_chimeric_search(index, sequence, minimum, mismatch_limit, gap_limit,
@@ -801,10 +818,10 @@ def fallback_records(index, header, name, reads, placements, *, chimeric, minimu
         mate = primary[1 - side] if len(reads) == 2 else None
         number = side if len(reads) == 2 else None
         leader = _alignment_row(index, header, name, read, primary[side], mate, number,
-                                standard_chimeric=standard_chimeric)
+                                standard_chimeric=standard_chimeric, first_read=reads[0])
         supplemental = signals[side]
         records = [leader, *(_alignment_row(index, header, name, read, hit, mate, number, supplementary=True,
-                                             standard_chimeric=standard_chimeric) for hit in supplemental)]
+                                             standard_chimeric=standard_chimeric, first_read=reads[0]) for hit in supplemental)]
         if supplemental:
             links = [f"{row.reference_name},{row.reference_start + 1},{'-' if row.is_reverse else '+'},"
                      f"{row.cigarstring},{row.mapping_quality},{row.get_tag('NM')};" for row in records]

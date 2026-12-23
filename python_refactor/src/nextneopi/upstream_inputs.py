@@ -199,6 +199,16 @@ def parse_batch(path: Path, assay: str, rna_protocol: str = "standard", capture_
             raise UploadError(f"{name} 的每种样本角色应提供一份 BAM。")
         if len({(lane.role, lane.first, lane.second) for lane in lanes}) != len(lanes):
             raise UploadError(f"{name} 包含重复的样本文件行。")
+        used = {}
+        for lane in lanes:
+            for path in (lane.first, lane.second):
+                if path is None:
+                    continue
+                stat = path.stat()
+                file_id = stat.st_dev, stat.st_ino
+                if file_id in used:
+                    raise UploadError(f"{name} 重复使用读段文件 {path.name}（{used[file_id]}、{lane.role}）。")
+                used[file_id] = lane.role
         hla_files = {lane.hla for lane in lanes if lane.hla is not None}
         hla_content = {frozenset(checked_hla[file]) for file in hla_files}
         known_sex = {lane.sex for lane in lanes if lane.sex is not None}

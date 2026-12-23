@@ -120,6 +120,14 @@ def potential_snv_positions(samples, reference, chrom: str, targets: list[tuple[
         for read in sample.fetch(chrom, start, end):
             if read_tier(read) != ReadTier.TIER1 or not read.query_sequence:
                 continue
+            cigar = read.cigartuples
+            if len(cigar or ()) == 1 and cigar[0][0] in (0, 7, 8):
+                # Check the full ungapped span first. An exact match cannot
+                # contribute a mismatch inside a clipped target interval.
+                offset = read.reference_start - region_start
+                if (offset >= 0 and len(read.query_sequence) == cigar[0][1]
+                        and region.startswith(read.query_sequence.encode(), offset)):
+                    continue
             read = _normalize_mapped_read(read, region, region_start)
             bases = read.query_sequence.upper().encode()
             query, mapped = 0, read.reference_start
@@ -141,7 +149,8 @@ def potential_snv_positions(samples, reference, chrom: str, targets: list[tuple[
 
 def call_shard(normal_bam: Path, tumor_bam: Path, fasta: Path, bed: Path | None, chrom: str, start: int, end: int,
                snv_vcf: Path, indel_vcf: Path, *, snv_model: EVSModel, indel_model: EVSModel,
-               manta_vcf: Path | None = None, chromosome_depth: float | None = None) -> dict:
+               manta_vcf: Path | None = None, chromosome_depth: float | None = None,
+               block: tuple[int, int] | None = None) -> dict | tuple:
     """Write BGZF VCFs and indexes for all case targets intersecting one shard."""
     if snv_vcf.resolve() == indel_vcf.resolve() or any(not path.name.endswith(".vcf.gz") for path in (snv_vcf, indel_vcf)):
         raise ValueError("Specify two distinct .vcf.gz outputs")
@@ -152,6 +161,14 @@ def call_shard(normal_bam: Path, tumor_bam: Path, fasta: Path, bed: Path | None,
         if not 0 <= start < end <= length:
             raise ValueError(f"Invalid Strelka shard range for {chrom}")
         targets = target_ranges(bed, chrom, start, end) if bed is not None else [(start, end)]
+        full_targets = targets
+        if block is not None:
+            lo, hi = block
+            if (bed is None or chromosome_depth is not None or not 0 <= lo < hi <= len(targets)
+                    or (lo and targets[lo][0] - targets[lo - 1][1] <= 5000)
+                    or (hi < len(targets) and targets[hi][0] - targets[hi - 1][1] <= 5000)):
+                raise ValueError("Strelka block must contain whole WES read-buffer regions")
+            targets = targets[lo:hi]
         max_depth = None if chromosome_depth is None else chromosome_depth * 3
         max_candidate_depth = None if max_depth is None else max_depth * 3
         samples = [stack.enter_context(pysam.AlignmentFile(path)) for path in (normal_bam, tumor_bam)]
@@ -163,7 +180,12 @@ def call_shard(normal_bam: Path, tumor_bam: Path, fasta: Path, bed: Path | None,
         source_regions = iter(_source_regions(targets))
         bed_source = stack.enter_context(pysam.TabixFile(str(bed))) if bed is not None else None
         source_end = -1
-        for batch in target_batches(targets):
+        # Share BAM decoding across nearby batches, never across the
+        # caller's pileup reset boundary. Keep each batch and its own
+        # realignment cache, reference context and scientific limits intact.
+        chunks = list(target_batches(targets))
+        window_end = -1
+        for i, batch in enumerate(chunks):
             batches += 1
             left, right = batch[0][0], batch[-1][1]
             mark = perf_counter()
@@ -173,10 +195,22 @@ def call_shard(normal_bam: Path, tumor_bam: Path, fasta: Path, bed: Path | None,
                                                     samples, seed_source, bed_source)
                 span_history = ReadSpanHistory(samples, chrom, max(0, source_start - 149),
                                                min(length, source_end + 149))
-            windows = tuple(ReadWindow(sample, chrom, max(0, left - _BAM_CONTEXT),
-                                       min(length, right + _BAM_CONTEXT), pileup_start=pileup_start,
-                                       span_history=span_history)
-                            for sample in samples)
+                window_end = -1
+            if right > window_end:
+                window_end = right
+                if bed is not None:
+                    j = i + 1
+                    while j < len(chunks) and chunks[j][-1][1] <= min(source_end, left + 16384):
+                        window_end = chunks[j][-1][1]
+                        j += 1
+                windows = tuple(ReadWindow(sample, chrom, max(0, left - _BAM_CONTEXT),
+                                           min(length, window_end + _BAM_CONTEXT), pileup_start=pileup_start,
+                                           span_history=span_history)
+                                for sample in samples)
+            else:
+                for window in windows:
+                    if window.realignments is not None:
+                        window.realignments.clear()
             inputs = *windows, reference
             positions = potential_snv_positions(windows, reference, chrom, batch)
             snv_sites += len(positions)
@@ -207,9 +241,23 @@ def call_shard(normal_bam: Path, tumor_bam: Path, fasta: Path, bed: Path | None,
                 competing = tuple(candidates[lo:hi])
                 call = call_indel(*inputs, candidate, competing=competing, evs_model=indel_model)
                 if call and call.score.quality:
-                    indels.append(add_indel_window(call, *inputs, competing, targets=targets, evs_model=indel_model,
+                    indels.append(add_indel_window(call, *inputs, competing, targets=full_targets, evs_model=indel_model,
                                                    max_chromosome_depth=max_depth))
             seconds["indel_score"] += perf_counter() - mark
+    summary = {"chrom": chrom, "start": start, "end": end, "targets": len(targets), "batches": batches,
+            "target_bases": sum(b - a for a, b in targets), "snv_sites_screened": snv_sites,
+            "indel_candidates": indel_candidates, "snvs": len(snvs), "indels": len(indels),
+            "seconds": {**{k: round(v, 3) for k, v in seconds.items()}, "total": round(perf_counter() - started, 3)}}
+
+    if block is not None:
+        return summary, snvs, indels
+    _publish_shard(fasta, snv_vcf, indel_vcf, snvs, indels, chromosome_depth)
+    summary["seconds"]["total"] = round(perf_counter() - started, 3)
+    return summary
+
+
+def _publish_shard(fasta, snv_vcf, indel_vcf, snvs, indels, chromosome_depth):
+    with ExitStack() as stack:
         outputs = []
         for destination, writer, calls in ((snv_vcf, write_snv_vcf, snvs), (indel_vcf, write_indel_vcf, indels)):
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -221,10 +269,43 @@ def call_shard(normal_bam: Path, tumor_bam: Path, fasta: Path, bed: Path | None,
         for staged, destination in outputs:
             staged.replace(destination)
             staged.with_suffix(".gz.tbi").replace(destination.with_suffix(".gz.tbi"))
-    return {"chrom": chrom, "start": start, "end": end, "targets": len(targets), "batches": batches,
-            "target_bases": sum(b - a for a, b in targets), "snv_sites_screened": snv_sites,
-            "indel_candidates": indel_candidates, "snvs": len(snvs), "indels": len(indels),
-            "seconds": {**{k: round(v, 3) for k, v in seconds.items()}, "total": round(perf_counter() - started, 3)}}
+
+
+def shard_blocks(bed, chrom, start, end, workers):
+    """Group complete read-buffer regions. Never cut within a source region."""
+    targets = target_ranges(bed, chrom, start, end)
+    total = sum(b - a for a, b in targets)
+    if workers < 2 or total < 131072:
+        return (None,)
+    capacity = max(32768, (total + workers - 1) // workers)
+    starts = [left for left, _ in targets]
+    groups = []
+    first = size = 0
+    for left, right in _source_regions(targets):
+        lo = bisect_left(starts, left)
+        hi = bisect_left(starts, right, lo)
+        weight = sum(b - a for a, b in targets[lo:hi])
+        if size and size + weight > capacity:
+            groups.append((first, lo))
+            first, size = lo, 0
+        size += weight
+    if not groups:
+        return (None,)
+    return (*groups, (first, len(targets)))
+
+
+def publish_blocks(fasta, snvs_path, indels_path, parts):
+    """Publish a single WES shard in its original batch and candidate order."""
+    head = parts[0][0]
+    summary = {k: head[k] for k in ("chrom", "start", "end")}
+    for key in ("targets", "target_bases", "batches", "snv_sites_screened", "indel_candidates", "snvs", "indels"):
+        summary[key] = sum(row[key] for row, _, _ in parts)
+    summary["seconds"] = {key: round(sum(row["seconds"][key] for row, _, _ in parts), 3)
+                          for key in head["seconds"]}
+    _publish_shard(fasta, snvs_path, indels_path,
+                   [item for _, values, _ in parts for item in values],
+                   [item for _, _, values in parts for item in values], None)
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:

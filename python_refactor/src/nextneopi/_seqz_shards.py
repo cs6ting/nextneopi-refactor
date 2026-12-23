@@ -4,6 +4,7 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
+from heapq import heapreplace
 from pathlib import Path
 from struct import error as StructError, unpack_from
 
@@ -103,8 +104,38 @@ def _nearest_uncovered(sources: Sequence[AlignmentFile], chrom: str, desired: in
     return min(candidates, key=lambda coordinate: abs(coordinate - desired), default=None)
 
 
+def _balance_parts(workload: Mapping[str, int], workers: int) -> dict[str, int]:
+    """Refine the longest-first schedule using the same mapped counts as dispatch."""
+    total = max(1, sum(workload.values()))
+    parts = {c: max(1, (w * workers + total - 1) // total) for c, w in workload.items()}
+    if workers <= 1 or len(parts) > 64 or workers > 256:
+        return parts
+
+    def predicted(split):
+        loads = [0.0] * workers
+        sizes = (w / split[c] for c, w in workload.items() for _ in range(split[c]))
+        for size in sorted(sizes, reverse=True):
+            heapreplace(loads, loads[0] + size)
+        # Prefer the smallest amount of additional unbinned intermediate
+        # data when several choices have the same projected tail.
+        raw = sum(w for c, w in workload.items() if split[c] > 1)
+        return max(loads), raw
+
+    for _ in range(min(workers, len(parts))):
+        prior, _ = predicted(parts)
+        if not prior:
+            break
+        (score, _), key = min((predicted({**parts, c: n + 1}), c)
+                              for c, n in parts.items() if workload[c])
+        # Small theoretical gains can be lost to another FASTA and GC pass.
+        if score >= 0.99 * prior:
+            break
+        parts[key] += 1
+    return parts
+
+
 def plan_seqz_shards(bams: Sequence[Path], reference: Path, contigs: Iterable[str], workers: int, *,
-                     weights: Mapping[str, int] | None = None, gap_radius: int = 65_536
+                     weights: Mapping[str, int] | None = None, gap_radius: int = 65_536, balance: bool = False
                      ) -> dict[str, tuple[tuple[int, int], ...]]:
     """Return zero-based half-open intervals in the requested contig order."""
     if not bams or workers < 1 or gap_radius < 0:
@@ -139,9 +170,11 @@ def plan_seqz_shards(bams: Sequence[Path], reference: Path, contigs: Iterable[st
             raise ValueError("Sequenza shard weights must be nonnegative")
         total = max(1, sum(workload.values()))
 
+        refined = _balance_parts(workload, workers) if balance else {}
         plan = {}
         for chrom, length in lengths.items():
-            parts = min(length, max(1, (workload[chrom] * workers + total - 1) // total))
+            default = max(1, (workload[chrom] * workers + total - 1) // total)
+            parts = min(length, refined.get(chrom, default))
             boundaries = [0]
             for target in _split_targets(length, parts, track.get(chrom)):
                 if target <= boundaries[-1]:

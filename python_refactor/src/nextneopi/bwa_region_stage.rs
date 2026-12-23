@@ -537,7 +537,7 @@ fn alignment_key(region: &Candidate) -> (Reverse<i64>, i64, i64) {
 }
 
 impl Reduction {
-    fn reduce<'a>(&'a mut self, regions: &[Candidate], reference_length: i64) -> Option<&'a [Candidate]> {
+    fn reduce<'a>(&'a mut self, regions: &[Candidate], reference_length: Option<i64>) -> Option<&'a [Candidate]> {
         self.ordered.clear();
         self.ordered.extend_from_slice(regions);
         sort_bwa(&mut self.ordered, |region| region[3]);
@@ -564,7 +564,7 @@ impl Reduction {
                         break;
                     }
                     self.removed[j] = true;
-                } else if may_join(left, right, reference_length) {
+                } else if reference_length.is_some_and(|len| may_join(left, right, len)) {
                     // The exact split-alignment traceback can also change the
                     // later comparisons. Hand it all original rows in order.
                     return None;
@@ -663,7 +663,7 @@ pub unsafe extern "C" fn extend_region_batch(
             let original = &extended[..count];
             let (regions, state) = if count < 2 {
                 (original, 0)
-            } else if let Some(reduced) = reduction.reduce(original, reference_length) {
+            } else if let Some(reduced) = reduction.reduce(original, Some(reference_length)) {
                 (reduced, REDUCED)
             } else {
                 (original, MERGE_SPLITS)
@@ -679,4 +679,34 @@ pub unsafe extern "C" fn extend_region_batch(
         assert_eq!(cursor, (*raw).0.len());
         Box::into_raw(Box::new(Batch(output)))
     })).unwrap_or(std::ptr::null_mut())
+}
+
+
+/// The rescue stage removes overlaps without joining split alignments.
+/// Carry the input index through the same two sorts, so Python can reuse
+/// the original objects, including all fields not needed for filtering.
+#[no_mangle]
+pub unsafe extern "C" fn rescue_indices(
+    data: *const u8, bytes: usize, output: *mut u32, capacity: usize,
+) -> usize {
+    const WIDTH: usize = 32;
+    if data.is_null() || output.is_null() || bytes % WIDTH != 0 || bytes == 0
+        || bytes / WIDTH > capacity || bytes / WIDTH > u32::MAX as usize {
+        return 0;
+    }
+    let rows = slice::from_raw_parts(data, bytes);
+    let result = slice::from_raw_parts_mut(output, bytes / WIDTH);
+    let mut candidates = Vec::with_capacity(result.len());
+    for (index, row) in rows.chunks_exact(WIDTH).enumerate() {
+        let short = |at| i64::from(i32::from_le_bytes(row[at..at+4].try_into().unwrap()));
+        let long = |at| i64::from_le_bytes(row[at..at+8].try_into().unwrap());
+        candidates.push([short(0), short(4), long(8), long(16), short(24), short(28),
+                         index as i64, 0, 0, 0]);
+    }
+    let mut reducer = Reduction::default();
+    let Some(hits) = reducer.reduce(&candidates, None) else { return 0; };
+    for (slot, hit) in result.iter_mut().zip(hits) {
+        *slot = hit[6] as u32;
+    }
+    hits.len()
 }

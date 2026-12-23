@@ -232,7 +232,7 @@ class AlleleModel:
 
 
 def score_tsv(queries: TextIO, output: TextIO, alleles: Mapping[str, AlleleModel],
-              encoding: ContextEncoding) -> int:
+              encoding: ContextEncoding, *, ties: dict | None = None) -> int:
     """Score full-context queries and emit the verified default output columns."""
     if not alleles or any(not name or any(ch in name for ch in "\t\r\n") for name in alleles):
         raise ValueError("Provide a nonempty ordered mapping of named allele models")
@@ -250,6 +250,10 @@ def score_tsv(queries: TextIO, output: TextIO, alleles: Mapping[str, AlleleModel
         features = encoding.encode(context)
         scores = {name: model.score(peptide, features) for name, model in alleles.items()}
         name, best = min(scores.items(), key=lambda item: item[1].rank)
+        if ties is not None:
+            members = [key for key, item in scores.items() if item.rank == best.rank]
+            if len(members) > 1:
+                ties[str(count)] = members
         start = best.binding.core_start
         writer.writerow((*row, name, best.rank, peptide[start:start + _CORE_LENGTH], start + 1,
                          best.binding.specificity, *(value for result in scores.values()
@@ -340,7 +344,8 @@ def load_parameters(path: str | Path) -> tuple[dict[str, AlleleModel], ContextEn
         raise ValueError(f"Invalid parameter manifest: {error}") from error
 
 
-def score_file(parameters: Path, queries: Path, output: Path, selected: Sequence[str] | None = None) -> None:
+def score_file(parameters: Path, queries: Path, output: Path, selected: Sequence[str] | None = None,
+               *, ties: dict | None = None) -> None:
     if output.resolve() in (queries.resolve(), parameters.resolve()):
         raise ValueError("output must differ from both inputs")
     alleles, encoding = load_parameters(parameters)
@@ -357,7 +362,7 @@ def score_file(parameters: Path, queries: Path, output: Path, selected: Sequence
               NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=output.parent,
                                  prefix=f".{output.name}.", delete=False) as stream):
             temporary = Path(stream.name)
-            score_tsv(source, stream, alleles, encoding)
+            score_tsv(source, stream, alleles, encoding, ties=ties)
         temporary.replace(output)
     finally:
         if temporary is not None:

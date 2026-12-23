@@ -8,10 +8,12 @@ from functools import partial
 from hashlib import sha256
 import json
 from multiprocessing import get_context
+import os
 from os import environ
 from pathlib import Path
 from shutil import copyfile, rmtree
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 from . import dna_workflow as dna, native_evidence as evidence, native_variants as variants
 from . import native_optional as optional
@@ -33,9 +35,11 @@ from .optitype_reference import optitype_inputs, packed_panel_files
 from .paired_read_trimming import fastp_trim_settings, write_trimmed_pairs, write_trimmed_single
 from .prediction_workflow import SPLICE_SUMMARY, SUMMARY
 from .quality_summary import write_quality_summary
+from . import release_profiles
 from .scientific_steps import summarize
 from .source_provenance import require_source, source_digest, source_manifest
-from .task_graph import ArtifactTask, execute_artifacts, file_stamp, write_status
+from .task_graph import (ArtifactTask, CriticalSchedule, HostSample, IdleBackfill, TaskDemand,
+                         execute_artifacts, file_stamp, write_status)
 from .upstream_inputs import CaseInputs, InputBatch, merge_reads, parse_batch
 
 
@@ -47,6 +51,23 @@ PAIRED_WES_DEFAULTS = {
 
 def listed_files(receipt: Path, key: str) -> tuple[Path, ...]:
     return tuple(Path(path) for path in json.loads(receipt.read_text())[key])
+
+
+def _star_sidecars(rt: Runtime, reads: tuple[Path, ...], work: Path, mode: str,
+                   staged: Path | None) -> tuple[Path, ...]:
+    """Match the mode-specific products of star_execution and the external STAR preset."""
+    if staged is not None:
+        return ()
+    engine = rt.options.get("star_alignment_engine", "python")
+    if engine == "star":
+        suffixes = ("SJ.out.tab", "Log.progress.out", "Log.final.out", "Log.out")
+    elif engine == "python":
+        suffixes = ("SJ.out.tab",)
+        if len(reads) == 2 and (mode == "expression" or int(rt.options.get("star_chim_max_segments", 2)) == 2):
+            suffixes += ("Log.progress.out", "Log.final.out")
+    else:
+        return ()  # The execution function reports unsupported engines.
+    return tuple(work / f"{mode}.{suffix}" for suffix in suffixes)
 
 
 def interval_products(rt: Runtime, wes: bool, output: Path) -> tuple[Path, ...]:
@@ -161,7 +182,7 @@ def fastqc(rt: Runtime, paths: tuple[Path, ...], output: Path, work: Path, *, en
 
 
 def trim(rt: Runtime, reads: tuple[Path, ...], trimmed: tuple[Path, ...], report: Path, work: Path,
-         *, output_plan=None) -> None:
+         *, output_plan=None, dna_stream=False) -> None:
     flags = rt.options.get("fastp_flags", [])
     engine = rt.options.get("fastp_engine", "python")
     if engine == "python":
@@ -173,6 +194,21 @@ def trim(rt: Runtime, reads: tuple[Path, ...], trimmed: tuple[Path, ...], report
         if settings is None:
             raise ValueError(f"Unsupported native fastp flags for {reads[0].name}: {flags!r}")
         if len(reads) == len(trimmed) == 2:
+            if rt.options.get("trim_bgzf", False):
+                if flags or trim_flags or routing.active:
+                    raise ValueError("BGZF trimming requires default paired settings")
+                from .trim_bgzf import write_bgzf
+
+                write_bgzf(*reads, trimmed, report=report, threads=rt.options.get("trim_bgzf_threads", 8))
+                return
+            mode = environ.get("NEXTNEOPI_DNA_TRIM_STREAM", "off").strip().lower()
+            if (dna_stream and mode in ("auto", "cpu", "gpu") and not flags and not trim_flags and not routing.active
+                    and rt.threads > 1 and all(p.suffix == ".gz" for p in trimmed)):
+                from .trim_stream import write_stream
+
+                _, status = write_stream(*reads, trimmed, report=report, threads=rt.threads, mode=mode)
+                print("DNA stream trim", status, flush=True)
+                return
             write_trimmed_pairs(*reads, trimmed, report=report, threads=rt.threads, settings=settings, command_flags=flags,
                                 routing=routing, keep_paired=True)
         elif len(reads) == len(trimmed) == 1:
@@ -183,9 +219,16 @@ def trim(rt: Runtime, reads: tuple[Path, ...], trimmed: tuple[Path, ...], report
         return
     if engine != "fastp":
         raise ValueError(f"Unknown FASTQ trimming engine: {engine}")
+    threads = rt.options.get("fastp_threads", rt.threads)
+    if type(threads) is not int or threads < 1:
+        raise ValueError("options.fastp_threads must be a positive integer")
+    if not isinstance(flags, list) or any(not isinstance(flag, str) for flag in flags):
+        raise ValueError("options.fastp_flags must be an argument list")
+    if any(flag.startswith("-w") or flag.partition("=")[0] in ("--thread", "--threads") for flag in flags):
+        raise ValueError("Set options.fastp_threads instead of passing a thread option in options.fastp_flags")
     options = [item for index, (input_file, output) in enumerate(zip(reads, trimmed, strict=True), 1)
                for item in (f"--in{index}", input_file, f"--out{index}", output)]
-    rt.run("fastp", "fastp", "--thread", rt.threads, *options, "--json", report, *flags, cwd=work)
+    rt.run("fastp", "fastp", "--thread", threads, *options, "--json", report, *flags, cwd=work)
 
 
 def alignment_qc(rt: Runtime, stem: str, marked: Path, final: Path, regions: Path, wes: bool, output: Path) -> None:
@@ -291,7 +334,7 @@ def tables_for(rt: Runtime, case: str, purity: Path, ccf: Path, vcf: Path, tumor
 
 def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path, regions: Path,
                tasks: dict[str, ArtifactTask], *, dna_only: bool, variants_only: bool = False,
-               validate_resources: bool = False) -> None:
+               validate_resources: bool = False, release_settings=None) -> None:
     case = sample.name
     work = output / "work" / case
     release = output / "results"
@@ -310,9 +353,15 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
     source_names = Counter(fastqc_stem(path) for lane in sample.lanes
                            for path in (lane.first, lane.second) if path is not None)
 
-    def add(name, parents, outputs, function, *arguments, discover=None, **kwargs):
+    def add(name, parents, outputs, function, *arguments, discover=None, resolved_inputs=(), **kwargs):
+        if release_settings and name in release_settings["tasks"]:
+            if not arguments or arguments[0] is not rt:
+                raise ValueError(f"Missing runtime for {name}")
+            local_rt = release_profiles.for_task(rt, release_settings["tasks"][name])
+            arguments = (local_rt, *arguments[1:])
         deps = tuple(parent if parent == "reference" else f"{case}/{parent}" for parent in parents)
-        tasks[f"{case}/{name}"] = ArtifactTask(deps, tuple(outputs), partial(function, *arguments, **kwargs), discover)
+        tasks[f"{case}/{name}"] = ArtifactTask(deps, tuple(outputs), partial(function, *arguments, **kwargs),
+                                               discover, resolved_inputs=tuple(resolved_inputs))
 
     for role in dna.DNA_ROLES + ("tumor_RNA",):
         lanes = tuple(lane for lane in sample.lanes if lane.role == role)
@@ -354,7 +403,7 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
                 if routing.splitting:
                     discover = partial(listed_files, receipt, "nextneopi_split_files")
             add(f"{role}.trim", (read_task,), (*trimmed, receipt, *auxiliary), trim, rt, raw, trimmed, receipt, trim_work,
-                output_plan=plan, discover=discover)
+                output_plan=plan, dna_stream=role in dna.DNA_ROLES, discover=discover)
             read_task = f"{role}.trim"
             reads[role] = trimmed
             trimmed_qc = tuple((fastqc_output / "zips" if ext == "zip" else fastqc_output) /
@@ -631,16 +680,46 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
         if native_fusions:
             chimeric_bam = rna_run / case / "STAR" / f"{case}.chimeric.bam"
             staged_bam = rt.paths.get("arriba_chimeric_bam")
-            if staged_bam is not None and staged_bam.absolute() == chimeric_bam.absolute():
-                raise ValueError("paths.arriba_chimeric_bam must be separate from the native fusion output")
-            add("rna_chimeric", () if staged_bam is not None else (rna_input,),
-                (chimeric_bam,),
-                evidence.chimeric_rna_bam, rt, reads["tumor_RNA"], chimeric_bam, chimeric_bam.parent)
             staged_expression = rt.paths.get("rna_expression_bam")
-            if staged_expression is not None and staged_expression.absolute() == rna_bam.absolute():
-                raise ValueError("paths.rna_expression_bam must be separate from the native expression output")
-            add(alignment_task, () if staged_expression is not None else (rna_input,), (rna_bam, Path(str(rna_bam) + ".bai")),
-                evidence.expression_rna_bam, rt, reads["tumor_RNA"], rna_bam, rna_bam.parent)
+            rna_reads = reads["tumor_RNA"]
+            expression_index = Path(f"{rna_bam}.bai")
+            chim_files = _star_sidecars(rt, rna_reads, rna_bam.parent, "chimeric", staged_bam)
+            expr_files = _star_sidecars(rt, rna_reads, rna_bam.parent, "expression", staged_expression)
+
+            # task_graph unlinks primary outputs before calling either producer.
+            # Check both tasks together, resolving directory aliases but not a cached
+            # BAM link whose target is legitimately the staged input.
+            written = [*chim_files, *expr_files]
+            if rt.options.get("star_alignment_engine") == "star":
+                if staged_bam is None or staged_expression is None:
+                    written.append(rna_bam.parent / "tools.log")
+                if staged_bam is None:
+                    written.append(rna_bam.parent / "chimeric.Aligned.out.bam")
+                if staged_expression is None:
+                    written.append(rna_bam.parent / "expression.Aligned.sortedByCoord.out.bam")
+            targets = {path.parent.resolve() / path.name for path in
+                       (chimeric_bam, rna_bam, expression_index, *written)}
+            inputs = {path for record in batch.cases for lane in record.lanes
+                      for path in (lane.first, lane.second, lane.hla) if path is not None}
+            inputs.update(rt.paths.values())
+            inputs.update(Path(f"{path}.bai") for path in (staged_bam, staged_expression) if path is not None)
+            for source in inputs:
+                if source.parent.resolve() / source.name in targets or source.resolve() in targets:
+                    raise ValueError(f"Input must be separate from the native STAR outputs: {source}")
+            target_names = {path.name for path in targets}
+            if any(path.parent.resolve() / path.name in targets for task in tasks.values()
+                   for path in task.outputs if path.name in target_names):
+                raise ValueError("A native STAR product coincides with another workflow output")
+            # Discovered files are opened for writing in place, not unlinked.
+            for path in written:
+                if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+                    raise ValueError(f"Refusing to overwrite a linked STAR product: {path}")
+            add("rna_chimeric", () if staged_bam is not None else (rna_input,), (chimeric_bam,),
+                evidence.chimeric_rna_bam, rt, rna_reads, chimeric_bam, chimeric_bam.parent,
+                discover=partial(tuple, chim_files) if chim_files else None)
+            add(alignment_task, () if staged_expression is not None else (rna_input,), (rna_bam, expression_index),
+                evidence.expression_rna_bam, rt, rna_reads, rna_bam, rna_bam.parent,
+                discover=partial(tuple, expr_files) if expr_files else None)
         else:
             fuse_parents = ("hla", rna_input, *(("manta",) if manta else ()))
             add("neofuse", fuse_parents, (neofuse_tpm, rna_bam, Path(str(rna_bam) + ".bai"), *fusion_reports),
@@ -663,7 +742,12 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
             add("arriba_native_evidence", fusion_inputs, products,
                 write_fusion_breakpoints, chimeric_bam, rt.path("gtf"), rt.path("fasta"), *products,
                 blacklist=rt.paths.get("arriba_blacklist"), known_fusions=rt.paths.get("arriba_known_fusions"),
+                gene_set_order=rt.paths.get("arriba_gene_set_order"),
                 genomic_sv=genomic_sv,
+                min_support=int(rt.options.get("arriba_min_support", 2)),
+                min_anchor=int(rt.options.get("arriba_min_anchor", 23)),
+                max_expected=float(rt.options.get("arriba_max_expected", 0.3)),
+                min_spliced_events=int(rt.options.get("arriba_min_spliced_events", 4)),
                 interesting_contigs=rt.options.get("arriba_interesting_contigs", ARRIBA_INTERESTING_CONTIGS),
                 mate_distance=int(rt.options.get("arriba_mate_distance", ARRIBA_FALLBACK_MATE_DISTANCE)),
                 viral_contigs=rt.options.get("arriba_viral_contigs", ("AC_*", "NC_*")),
@@ -678,6 +762,10 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
                 max_mismapper_fraction=float(rt.options.get("arriba_max_mismapper_fraction", 0.8)),
                 parallel_scan=rt.threads >= 2 and bool(rt.options.get("arriba_parallel_scan", True)),
                 annotation_cache=rt.paths.get("arriba_annotation_cache"),
+                gtf_features=rt.options.get("arriba_gtf_features"),
+                tags=rt.paths.get("arriba_tags"), protein_domains=rt.paths.get("arriba_protein_domains"),
+                fill_sequence_gaps=bool(rt.options.get("arriba_fill_sequence_gaps", False)),
+                strandedness=rt.options.get("arriba_strandedness", "auto"),
                 require_genomic_support=bool(rt.options.get("arriba_require_genomic_support", genomic_sv is not None)))
         rna_output = analysis / "04_expression"
         expression_engine = rt.options.get("rna_expression_engine", "python" if native_fusions else "neofuse")
@@ -699,6 +787,8 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
             add(fusion_report_task, ("arriba_native_evidence", "hla", expression_task), fusion_reports,
                 write_fusion_reports, products[0], products[2], hla, tpm, fusion_reports,
                 scores=rt.paths.get("fusion_binding_scores"), max_rank=float(rt.options.get("fusion_rank", 2)),
+                scorer_image=rt.paths.get("fusion_scorer_image"),
+                intra_op_threads=rt.options.get("fusion_intra_op_threads", 1),
                 require_scores=True, neofuse_layout=fusion_report_layout == "neofuse")
         vcf_for_prediction = rna_output / f"{case}_vep_somatic_gx.vcf.gz"
         add("rna_evidence", ("vep_pick", expression_task), (*variants.indexed(vcf_for_prediction),
@@ -748,17 +838,27 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
         score = analysis / "14_IGS" / "scoring.json"
         add("immunogenicity", ("pvacseq",), (score,), evidence.immune_score, rt, case, canonical, score,
             work / "immunogenicity", discover=partial(listed_files, score, "files"))
-    if "mixcr_engine" in rt.options or {"mixcr_germline_segments", "mixcr"} & rt.paths.keys():
-        if rt.options.get("mixcr_engine", "python") != "python":
-            raise ValueError("Set options.mixcr_engine to python or remove it to use native clone analysis")
-        reference = evidence.mixcr_reference(rt)
-        if reference is None or (validate_resources and not reference.is_file()):
-            raise ValueError("Set paths.mixcr_germline_segments to a local RepSeq.io library, MiXCR JAR, or germline TSV")
+    if ({"mixcr_engine", "mixcr_dna_preset", "mixcr_rna_preset"} & rt.options.keys()
+            or {"mixcr_germline_segments", "mixcr", "mixcr_dna_preset_spec", "mixcr_rna_preset_spec"}
+            & rt.paths.keys()):
+        engine = rt.options.get("mixcr_engine", "python")
+        if engine not in ("python", "licensed_reference"):
+            raise ValueError("Set options.mixcr_engine to python or licensed_reference")
         for role, inputs in reads.items():
             receipt = analysis / "15_BCR_TCR" / f"{role}-mixcr.json"
             read_task = f"{role}.trim" if rt.options.get("trim_rna" if role == "tumor_RNA" else "trim_dna") else f"{role}.reads"
+            if engine == "licensed_reference":
+                resources = evidence.licensed_mixcr_resources(rt, role, validate_resources)
+                add(f"{role}.mixcr", (read_task,), (receipt,), evidence.licensed_mixcr,
+                    rt, role, inputs, case, receipt, *resources,
+                    discover=partial(evidence.licensed_mixcr_outputs, receipt, case, role), resolved_inputs=resources)
+                continue
+            reference = evidence.mixcr_reference(rt, role)
+            if reference is None or (validate_resources and not reference.is_file()):
+                raise ValueError(f"Cannot resolve MiXCR library for {role}. Set paths.mixcr_germline_segments "
+                                 "to a local RepSeq.io library, MiXCR JAR, or germline TSV")
             add(f"{role}.mixcr", (read_task,), (receipt,), evidence.mixcr, rt, role, inputs, case, receipt, reference,
-                discover=partial(listed_files, receipt, "files"))
+                discover=partial(listed_files, receipt, "files"), resolved_inputs=(reference,))
     report = neo / f"{case}_sample_info.tsv"
     tmb_files = tuple(analysis / "07_MutationalBurden" / f"{case}_mutational_burden{suffix}.txt" for suffix in ("", "_coding"))
     add("sample_report", ("ccf", "pvacseq", "vep"), (report, *tmb_files, analysis / "14_CSiN" / f"{case}_CSiN.tsv"),
@@ -766,7 +866,22 @@ def case_tasks(rt: Runtime, batch: InputBatch, sample: CaseInputs, output: Path,
 
 
 def build_tasks(rt: Runtime, batch: InputBatch, output: Path, *, dna_only: bool, variants_only: bool = False,
-                validate_resources: bool = False) -> dict[str, ArtifactTask]:
+                validate_resources: bool = False, release_settings=None) -> dict[str, ArtifactTask]:
+    if not (dna_only or variants_only):
+        rna_cases = [case.name for case in batch.cases if any(lane.role == "tumor_RNA" for lane in case.lanes)]
+        staged = {"arriba_chimeric_bam", "rna_expression_bam", "arriba_genomic_sv"}
+        if rt.options.get("fusion_engine", "python") != "python":
+            staged = staged - {"rna_expression_bam"} if rt.options.get("arriba_native_evidence") else set()
+        shared = sorted(staged.intersection(rt.paths))
+        if len(rna_cases) > 1 and shared:
+            raise ValueError(f"Cannot share case-specific {', '.join(shared)} across RNA cases: {', '.join(rna_cases)}")
+        if rna_cases and {"rna_expression_bam", "arriba_chimeric_bam"}.issubset(shared):
+            expression, chimeric = rt.paths["rna_expression_bam"], rt.paths["arriba_chimeric_bam"]
+            # The two STAR profiles use different filters and sorting. Binding
+            # both links to one input also breaks task ownership on resume.
+            if (expression.resolve() == chimeric.resolve()
+                    or expression.is_file() and chimeric.is_file() and expression.samefile(chimeric)):
+                raise ValueError("rna_expression_bam and arriba_chimeric_bam must be distinct STAR outputs")
     resources = output / "results/supplemental/00_prepare_Intervals"
     tasks = {"reference": ArtifactTask((), (resources / "reference.json", *interval_products(rt, batch.assay == "wes", resources),
                                             resources / "regions.bed.gz", resources / "regions.bed.gz.tbi"),
@@ -775,7 +890,7 @@ def build_tasks(rt: Runtime, batch: InputBatch, output: Path, *, dna_only: bool,
                                                 *listed_files(resources / "reference.json", "files")))}
     for sample in batch.cases:
         case_tasks(rt, batch, sample, output, resources, tasks, dna_only=dna_only,
-                   variants_only=variants_only, validate_resources=validate_resources)
+                   variants_only=variants_only, validate_resources=validate_resources, release_settings=release_settings)
     if not dna_only:
         qc = output / "results/pipeline_info/QC"
         reports = tuple(output / "results/analyses" / sample.name / "QC" for sample in batch.cases)
@@ -794,6 +909,127 @@ def build_tasks(rt: Runtime, batch: InputBatch, output: Path, *, dna_only: bool,
     return tasks
 
 
+def _available_cpus() -> frozenset[int]:
+    try:
+        return frozenset(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return frozenset(range(os.cpu_count() or 1))
+
+
+def _cpu_ticks(cpus: frozenset[int]) -> tuple[int, int, int] | None:
+    """Linux per-CPU ticks for the scheduler's affinity mask. Fail closed."""
+    try:
+        if _available_cpus() != cpus:
+            return None
+        rows = {}
+        for line in Path("/proc/stat").read_text().splitlines():
+            label, *values = line.split()
+            if label.startswith("cpu") and label[3:].isdigit() and int(label[3:]) in cpus:
+                # Guest time is already included in user/nice.
+                ticks = list(map(int, values[:8]))
+                rows[int(label[3:])] = (sum(ticks), ticks[3], ticks[4])
+        if rows.keys() == cpus:
+            return tuple(map(sum, zip(*rows.values())))
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _host_sample(cpus: frozenset[int]) -> HostSample | None:
+    """Require Linux memory availability, swap counters and memory PSI for extra work."""
+    ticks = _cpu_ticks(cpus)
+    if ticks is None:
+        return None
+    try:
+        memory = {key: int(value) for key, value, unit in (
+            line.split() for line in Path("/proc/meminfo").read_text().splitlines()
+            if line.startswith(("MemAvailable:", "MemTotal:"))) if unit == "kB"}
+        swap = {key: int(value) for key, value in (
+            line.split() for line in Path("/proc/vmstat").read_text().splitlines()
+            if line.startswith(("pswpin ", "pswpout ")))}
+        # PSI 'some' includes full stalls. Compare cumulative times across
+        # the same interval as CPU and swap instead of an unrelated average.
+        pressure = Path("/proc/pressure/memory").read_text().splitlines()
+        some = next(line for line in pressure if line.startswith("some "))
+        stall = int(dict(part.split("=") for part in some.split()[1:])["total"])
+        if min([stall, *swap.values(), *memory.values()]) < 0:
+            return None
+        return HostSample(ticks, memory["MemAvailable:"], memory["MemTotal:"], swap["pswpin"], swap["pswpout"], stall)
+    except (OSError, ValueError, KeyError, StopIteration):
+        return None
+
+
+def _task_demand(name: str, rt: Runtime, container: str) -> TaskDemand:
+    """Top-level reservations only. Weights are relative costs, not measured seconds."""
+    step = name.rsplit("/", 1)[-1]
+    threads, options = rt.threads, rt.options
+    shards = int(options.get("variant_shard_workers", 1))
+    if step.endswith(".mixcr"):
+        return TaskDemand(int(options.get("mixcr_read_workers", threads)), background=True)
+    if step.endswith(".reads"):
+        return TaskDemand(threads if container == "bam" else 1)
+    if step.endswith(".fastqc") and options.get("fastqc_engine", "python") == "python":
+        return TaskDemand(min(threads, 2))
+    if step.endswith(".trim") and options.get("fastp_engine") == "fastp":
+        return TaskDemand(options.get("fastp_threads", threads))
+    if step.endswith(".dna"):
+        # Alignment can overlap uBAM creation. Merge and BQSR run in later phases.
+        workers = int(options.get("dna_shard_workers", 1))
+        align = threads + (min(threads, 2) if workers > 1 else 0)
+        return TaskDemand(max(align, workers, int(options.get("merge_workers", 1))), weight=8)
+    if step.endswith(".realign"):
+        native = all(options.get(key, "python") == "python"
+                     for key in ("realignment_engine", "realignment_targets_engine"))
+        return TaskDemand(max(threads, shards) if native else threads * shards, weight=5)
+    if step in {"rna_expression_alignment", "rna_chimeric"}:
+        return TaskDemand(max(threads, int(options.get("star_alignment_workers", threads))), weight=5)
+    if step == "germline":
+        native = options.get("haplotype_engine", "python") == "python"
+        per_shard = int(options.get("haplotype_region_workers", 1)) if native else threads
+        scoring = int(options.get("nvscore_threads", 16)) * int(options.get("nvscore_shard_workers", 2))
+        return TaskDemand(max(shards * per_shard, scoring), weight=4, exclusive_group="models")
+    if step == "mutect2":
+        native = options.get("mutect_engine", "python") == "python"
+        return TaskDemand(shards if native else threads * shards, weight=4)
+    if step in {"pvacseq", "pvacsplice"}:
+        return TaskDemand(threads * int(options.get("prediction_workers", 1)), exclusive_group="models")
+    if step == "fusion_reports":
+        return TaskDemand(int(options.get("fusion_intra_op_threads", 1)), exclusive_group="models")
+    if step in {"expression_table", "hla", "multiqc", "purity"} or step.startswith(("fusion_I_", "fusion_II_")):
+        return TaskDemand(1)
+    if step == "manta" and options.get("manta_engine", "python") == "python":
+        return TaskDemand(shards)
+    if step in {"manta", "strelka", "varscan", "phasing"}:
+        return TaskDemand(max(threads, shards))
+    return TaskDemand(threads)
+
+
+def _schedule(args, rt: Runtime, batch: InputBatch, tasks, release_settings=None) -> CriticalSchedule | None:
+    budget = getattr(args, "cpu_budget", None)
+    idle = getattr(args, "idle_backfill", False)
+    if getattr(args, "scheduler", None) in (None, "fifo"):
+        if budget is not None or idle:
+            raise ValueError("--cpu-budget and --idle-backfill require --scheduler critical")
+        return None
+    if args.workers is not None and args.workers < 1:
+        raise ValueError("workers must be positive")
+    cpus = _available_cpus()
+    available = len(cpus)
+    # Default to 80 of 96 CPUs, leaving headroom for I/O and native helper pools.
+    budget = max(1, available * 5 // 6) if budget is None else min(available, budget)
+    probe = IdleBackfill(available, partial(_host_sample, cpus), memory_gib=rt.memory) if idle else None
+    demands = {}
+    for name, task in tasks.items():
+        step = name.rsplit("/", 1)[-1]
+        local = task.run.args[0] if release_settings and step in release_settings["tasks"] else rt
+        demand = _task_demand(name, local, batch.container)
+        if release_settings and (step.endswith(".mixcr") or step == "arriba_native_evidence"):
+            # The large read loops must never share the workflow interpreter.
+            demand = replace(demand, exclusive_group="fusion-immune")
+        demands[name] = demand
+    return CriticalSchedule(budget, demands, probe)
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -801,14 +1037,42 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--capture-kit")
     parser.add_argument("--rna-protocol", choices=("standard", "tag3"), default="standard")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--profile", choices=release_profiles.PROFILES, help="Pinned paired WES/RNA release mode")
+    parser.add_argument("--workers", type=int, help="Strict upper bound on simultaneous top-level tasks (default 1)")
+    parser.add_argument("--scheduler", choices=("fifo", "critical"),
+                        help="Use FIFO or prioritize weighted downstream paths within a CPU budget")
+    parser.add_argument("--cpu-budget", type=int,
+                        help="Critical scheduler CPU estimate (default 5/6 of available CPUs, capped by affinity). "
+                             "An oversized task runs alone. This does not change internal thread counts.")
+    parser.add_argument("--idle-backfill", action="store_true",
+                        help="Recheck Linux CPU idle, MemAvailable, swap and memory PSI every 15s while blocked. "
+                             "Permit up to 3 extra foreground tasks, one per window, each <= 1/6 of available CPUs. "
+                             "Estimated CPU reservations may exceed capacity, --workers still applies.")
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--expected-source-sha256", help="Require the source digest approved for this run")
     parser.add_argument("--until", choices=("dna", "variants", "report"), default="report",
                         help="Stop after DNA preparation, variant annotation and phasing, or the full report")
 
 
+_DNA_SCRATCH = {"bwa_temp_dir", "ubam_temp_dir", "markdup_temp_dir", "bqsr_temp_dir"}
+
+
+def _scratch_identity(paths: dict[str, Path], *, resume: bool) -> dict:
+    # Temporary files change directory size and timestamps. Bind each configured
+    # role to the same physical directory without relaxing any input stamps.
+    result = {}
+    for role in sorted(_DNA_SCRATCH.intersection(paths)):
+        path = paths[role]
+        if not resume:
+            path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            raise ValueError(f"Missing or invalid scratch directory for {role}: {path}")
+        result[role] = [str(path), str(path.resolve(strict=True)), *file_stamp(path)[:2]]
+    return result
+
+
 def launch(args: argparse.Namespace) -> dict:
+    started = perf_counter()
     from .bwa_seeds import packed_index_prefix
 
     implementation = source_manifest(Path(__file__).parent)
@@ -822,21 +1086,38 @@ def launch(args: argparse.Namespace) -> dict:
     config_text, manifest_text = config.read_text(), args.manifest.read_text()
     batch = parse_batch(args.manifest, args.assay, args.rna_protocol, args.capture_kit)
     rt = load_runtime(config, args.assay, args.capture_kit)
+    settings = None
+    if getattr(args, "profile", None):
+        rt, settings = release_profiles.configure(rt, batch, args)
+        args = argparse.Namespace(**{**vars(args), "workers": settings["workers"], "scheduler": settings["scheduler"]})
+    elif args.workers is None:
+        args = argparse.Namespace(**{**vars(args), "workers": 1})
     tasks = build_tasks(rt, batch, output, dna_only=args.until == "dna", variants_only=args.until == "variants",
-                        validate_resources=not args.plan_only)
+                        validate_resources=not args.plan_only, release_settings=settings)
     if (config.read_text(), args.manifest.read_text()) != (config_text, manifest_text):
         raise ValueError("Config or manifest changed while preparing the workflow")
     provenance = {"source_sha256": implementation_digest, "config_sha256": sha256(config_text.encode()).hexdigest(),
                   "manifest_sha256": sha256(manifest_text.encode()).hexdigest()}
+    if settings:
+        release_profiles.verify_graph(tasks, settings)
+        provenance["release"] = settings
+    schedule = _schedule(args, rt, batch, tasks, settings)
     if args.plan_only:
-        return {"state": "PLANNED", "engine": "python", **provenance, "tasks": {
+        plan = {"state": "PLANNED", "engine": "python", **provenance, "tasks": {
             name: {"parents": list(step.parents), "outputs": [str(p) for p in step.outputs]} for name, step in tasks.items()
         }}
+        if schedule:
+            plan.update(workers=args.workers, scheduler=schedule.describe({k: v.parents for k, v in tasks.items()}))
+        return plan
     if not 1 <= args.workers:
         raise ValueError("workers must be positive")
     if args.until == "report" and "supported_hla" not in rt.paths:
         raise ValueError("Supply paths.supported_hla for the full run")
-    drafts = [p for p in rt.paths.values() if p.exists()]
+    status = output / "results/pipeline_info" / RUN_STATUS
+    scratch = _scratch_identity(rt.paths, resume=status.is_file())
+    # Filter by role, not by path. A resource also used as scratch still
+    # receives its complete scientific input fingerprint.
+    drafts = [p for role, p in rt.paths.items() if role not in _DNA_SCRATCH and p.exists()]
     if args.until == "report" and (deepimmuno_assets := rt.paths.get("deepimmuno_assets")) is not None:
         from .deepimmuno import asset_files
 
@@ -857,9 +1138,20 @@ def launch(args: argparse.Namespace) -> dict:
         from .netmhcstabpan import asset_files as stability_assets
 
         drafts.extend(stability_assets(netmhcstabpan_assets))
-    alt = Path(f"{packed_index_prefix(rt.path('bwa_index'))}.alt")
-    if alt.is_file():
+    fasta = rt.path("fasta")
+    index = packed_index_prefix(rt.path("bwa_index"))
+    drafts.extend((Path(f"{fasta}.fai"), fasta.with_suffix(".dict")))
+    drafts.extend(Path(f"{index}.{suffix}") for suffix in ("amb", "ann", "bwt", "pac", "sa"))
+    if (alt := Path(f"{index}.alt")).is_file():
         drafts.append(alt)
+    if (star := rt.paths.get("star")) and star.is_dir() and any(
+        name.endswith(("/rna_chimeric", "/rna_expression_alignment", "/neofuse")) for name in tasks
+    ):
+        drafts.extend(path for path in sorted(star.iterdir()) if path.is_file())
+    for path in rt.paths.values():
+        if path.name.endswith((".vcf.gz", ".bed.gz", ".bam", ".vcf")):
+            drafts.extend(sidecar for suffix in (".tbi", ".csi", ".bai", ".idx")
+                          if (sidecar := Path(f"{path}{suffix}")).is_file())
     drafts.extend(path for sample in batch.cases for lane in sample.lanes
                   for path in (lane.first, lane.second, lane.hla) if path is not None)
     if args.until != "dna" and (release := variants.vep_release(rt)) is not None:
@@ -870,11 +1162,14 @@ def launch(args: argparse.Namespace) -> dict:
         drafts.extend(file for kind in ("dna", "rna") if f"hla_{kind}_fasta" not in rt.paths
                       and (prefix := rt.paths.get(f"hla_{kind}")) is not None
                       for file in packed_panel_files(prefix) if file.is_file())
-    if any(name.endswith(".mixcr") for name in tasks) and (reference := evidence.mixcr_reference(rt)) is not None:
-        drafts.append(reference)
+    # Use the paths bound to the actual tasks. A second library lookup can
+    # pick a different file if aliases change after task construction.
+    drafts.extend(dict.fromkeys(path for task in tasks.values() for path in task.resolved_inputs))
     inputs = {str(path): file_stamp(path) for path in drafts}
-    status = output / "results/pipeline_info" / RUN_STATUS
     identity = {"config": config_text, "manifest": manifest_text, "assay": args.assay,
                 "capture_kit": args.capture_kit, "rna_protocol": args.rna_protocol, "until": args.until,
-                "inputs": inputs, "implementation": implementation, **provenance}
-    return execute_artifacts(tasks, status, workers=args.workers, identity=identity)
+                "inputs": inputs, "implementation": implementation, "planned_tasks": sorted(tasks), **provenance}
+    if scratch:
+        identity["scratch_directories"] = scratch
+    return execute_artifacts(tasks, status, workers=args.workers, identity=identity,
+                             preparation_seconds=perf_counter() - started, schedule=schedule)

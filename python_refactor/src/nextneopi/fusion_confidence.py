@@ -36,7 +36,8 @@ def _coverage_eligible(read):
 
 
 def _record(read):
-    return read.reference_name, read.reference_start, read.cigartuples, read.is_duplicate
+    return (read.reference_name, read.reference_start, read.cigartuples, read.is_duplicate,
+            read.is_reverse, read.reference_end)
 
 
 def _cover_fragment(first, second, wanted, counts):
@@ -75,27 +76,66 @@ def _cover_fragment(first, second, wanted, counts):
             window = stop // _WINDOW_SIZE
 
 
-def fragment_coverage(bam, points, *, external_duplicate_marking=False):
+def fragment_coverage(bam, points, *, external_duplicate_marking=False, endpoint_windows=None,
+                      readthrough_hits=(), assembly_contigs=None):
+    """Accumulate directional coverage and, when requested, intact fragment ends."""
     requested = defaultdict(set)
     for point in points:
         window = direction_window(point)
         if window >= 0:
             requested[point.chrom].add(window)
     wanted = {chrom: sorted(values) for chrom, values in requested.items()}
-    counts, eligible_pairs = Counter(), set()
-    if not wanted:
-        return counts
+    counts, eligible_pairs, endpoints = Counter(), set(), set()
+    regions = endpoint_windows or {}
+
+    def eligible(read):
+        return (_coverage_eligible(read)
+                and (assembly_contigs is None or read.reference_name in assembly_contigs))
+
+    def record_fragment(first, second, key, discordant=False, ordinal=None):
+        # Check contigs after collation so an unselected arm consumes
+        # its actual mate rather than leaving it for a later occurrence.
+        if assembly_contigs is not None and (first[0] not in assembly_contigs
+                                              or second is not None and second[0] not in assembly_contigs):
+            return
+        if external_duplicate_marking and first[3]:
+            return
+        _cover_fragment(first, second, wanted, counts)
+        # The caller captures extract_read_through_alignment's return at
+        # the second record. Legacy callers may provide just (QNAME, HI).
+        if (not regions or discordant or key in readthrough_hits
+                or ordinal is not None and (*key, ordinal) in readthrough_hits):
+            return
+        # read_stats.cpp tests bam_cigar_type (a consumption bitmask) against
+        # BAM_CSOFT_CLIP (4). This does not reject a clipped proper pair.
+        start, end = first, first if second is None else second
+        if second is not None and first[4]:
+            start, end = second, first
+        start_window = start[1] // _WINDOW_SIZE
+        if start_window in regions.get(start[0], ((), ()))[0]:
+            endpoints.add((start[0], "upstream", start_window))
+        if end[5] is not None:
+            end_window = (end[5] - 1) // _WINDOW_SIZE
+            if end_window in regions.get(end[0], ((), ()))[1]:
+                endpoints.add((end[0], "downstream", end_window))
+
+    if not wanted and not regions:
+        return counts if endpoint_windows is None else (counts, endpoints)
     with AlignmentFile(str(bam), "rb") as source:
         for read in source.fetch(until_eof=True, multiple_iterators=True):
-            if not _coverage_eligible(read) or not _covers_requested_window(read, wanted):
+            if not eligible(read):
+                continue
+            starts, ends = regions.get(read.reference_name, ((), ()))
+            if (not _covers_requested_window(read, wanted) and read.reference_start // _WINDOW_SIZE not in starts
+                    and (read.reference_end is None or (read.reference_end - 1) // _WINDOW_SIZE not in ends)):
                 continue
             if read.is_paired and read.is_proper_pair:
                 eligible_pairs.add(_key(read))
-            elif not external_duplicate_marking or not read.is_duplicate:
-                _cover_fragment(_record(read), None, wanted, counts)
+            else:
+                record_fragment(_record(read), None, _key(read), discordant=read.is_paired)
         mates = {}
         if eligible_pairs:
-            for read in source.fetch(until_eof=True, multiple_iterators=True):
+            for ordinal, read in enumerate(source.fetch(until_eof=True, multiple_iterators=True)):
                 if not _coverage_eligible(read) or not read.is_paired or not read.is_proper_pair:
                     continue
                 key = _key(read)
@@ -103,9 +143,11 @@ def fragment_coverage(bam, points, *, external_duplicate_marking=False):
                     continue
                 if (mate := mates.pop(key, None)) is None:
                     mates[key] = _record(read)
-                elif not external_duplicate_marking or not read.is_duplicate:
-                    _cover_fragment(_record(read), mate, wanted, counts)
-    return counts
+                else:
+                    record_fragment(_record(read), mate, key, ordinal=ordinal)
+    for target in counts:
+        counts[target] = min(counts[target], 65535)
+    return counts if endpoint_windows is None else (counts, endpoints)
 
 
 def _related_deletion(row, peers):
@@ -116,7 +158,7 @@ def _related_deletion(row, peers):
         ga, gb = other["genes"]
         if (other["reason"] == "." and sum(other["split"])
                 and a.direction == "downstream" and b.direction == "upstream"
-                and ((ga == gene_a) != (gb == gene_b)) and (a, b) != (first, second)
+                and ((ga == gene_a) != (gb == gene_b)) and (a.position, b.position) != (first.position, second.position)
                 and b.position > first.position and a.position < second.position):
             return True
     return False
@@ -130,10 +172,16 @@ def _support_confidence(row, peers, spliced_peers):
     first, second = row["first"], row["second"]
     split_a, split_b = row["split"]
     spliced_a, spliced_b = row["confidence_spliced"]
-    exonic_a, exonic_b = (site in {"exonic", "splice-site"} for site in row["sites"])
+    exonic_a, exonic_b = (site in {"exonic", "splice-site"} for site in (row.get("prefilter_sites") or row["sites"]))
     expected, support, mates = row["expected"], row["support"], row["discordant"]
     # Arriba casts the count and stores the coverage quotient as C++ float.
-    raw_support = _single_precision(row["raw_support"])
+    # Neighbors merged by count alone have no entries in the three lists
+    # used as a coverage numerator. ITD neighbors do contribute records.
+    evidence = row.get("evidence")
+    count_only = getattr(evidence, "count_only_splits", None)
+    transferred = len(evidence.split_reads.keys() & count_only) if count_only else 0
+    physical = getattr(evidence, "physical_support", None)
+    raw_support = _single_precision(row["raw_support"] - transferred if physical is None else physical)
     fraction = _single_precision(raw_support / max(1, *row["confidence_cover"]))
     same_gene = row["genes"][0] == row["genes"][1]
     same_contig = first.chrom == second.chrom
@@ -182,7 +230,7 @@ def _support_confidence(row, peers, spliced_peers):
     return confidence
 
 
-def assign_fusion_confidence(events):
+def assign_fusion_confidence(events, *, rejected_peers=()):
     by_gene = defaultdict(list)
     spliced_pairs = defaultdict(list)
     for row in events:
@@ -190,14 +238,23 @@ def assign_fusion_confidence(events):
             by_gene[gene].append(row)
         if all(row["confidence_spliced"]):
             spliced_pairs[row["genes"]].append((row["first"].position, row["second"].position))
+    # filter_genomic_support.cpp:337-358 does not check the other fusion's
+    # filter for the splice bonus. The deletion test above does check it.
+    for row in rejected_peers:
+        if row["reason"] != "." and all(row["confidence_spliced"]):
+            spliced_pairs[row["genes"]].append((row["first"].position, row["second"].position))
     for row in events:
+        if row["reason"] != ".":
+            row["confidence"] = "low"
+            continue
         gene_a, gene_b = row["genes"]
         peers = (*by_gene[gene_a], *by_gene[gene_b])
-        score = (_support_confidence(row, peers, spliced_pairs[row["genes"]]) if row["reason"] == "." else 0)
+        score = _support_confidence(row, peers, spliced_pairs[row["genes"]])
         row["confidence"] = ("low", "medium", "high")[score]
 
-def filter_fusions_without_genomic_support(events, viral):
-    assign_fusion_confidence(events)
+
+def filter_fusions_without_genomic_support(events, viral, *, rejected_peers=()):
+    assign_fusion_confidence(events, rejected_peers=rejected_peers)
     for row in events:
         if (row["reason"] == "." and row["genomic"] is None and row["confidence"] == "low"
                 and not any(row[end].chrom in viral for end in ("first", "second"))):

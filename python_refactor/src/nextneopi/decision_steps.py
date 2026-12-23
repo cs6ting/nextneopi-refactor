@@ -16,33 +16,37 @@ VCF_FIELD = re.compile(r"##(INFO|FORMAT)=<ID=([^,]+),Number=([^,]+),Type=([^,>]+
 
 def _vcf_header(stream):
     meta = []
-    contigs = set()
+    contigs = {}
     for line in stream:
         if line.startswith("##"):
             meta.append(line)
             if line.startswith("##contig=<ID="):
-                contigs.add(line[len("##contig=<ID="):].split(",", 1)[0].split(">", 1)[0])
+                contig = line[len("##contig=<ID="):].split(",", 1)[0].split(">", 1)[0]
+                contigs.setdefault(contig, len(contigs))
         elif line.startswith("#CHROM\t"):
             return meta, line, line.rstrip("\r\n").split("\t")[9:], contigs
     raise ValueError(f"{stream.name}: VCF has no column header")
 
 
-def _vcf_records(stream):
+def _vcf_records(stream, contigs):
+    previous = None
     for line in stream:
         if line.strip() and not line.startswith("#"):
             values = line.rstrip("\r\n").split("\t")
-            yield (values[0], int(values[1])), values
+            if contigs and values[0] not in contigs:
+                raise ValueError(f"{stream.name}: undeclared contig {values[0]}")
+            key = (contigs.get(values[0], values[0]), int(values[1]))
+            if previous is not None and key < previous:
+                raise ValueError(f"{stream.name}: records are not sorted in primary VCF order at {values[0]}:{values[1]}")
+            previous = key
+            yield key, values
 
 
-def _consensus_rows(readers):
-    streams = [iter(_vcf_records(reader)) for reader in readers]
+def _consensus_rows(readers, contigs):
+    streams = [_vcf_records(reader, contigs) for reader in readers]
     pending = [next(stream, None) for stream in streams]
-    chrom = None
     while any(item is not None for item in pending):
-        present = [item[0] for item in pending if item is not None]
-        same_contig = [key for key in present if key[0] == chrom]
-        key = min(same_contig or present)
-        chrom = key[0]
+        key = min(item[0] for item in pending if item is not None)
         selected = [index for index, item in enumerate(pending) if item is not None and item[0] == key]
         if selected[0] == 0:
             yield pending[0][1], selected[1:]
@@ -111,7 +115,7 @@ def write_somatic_consensus(primary: Path, primary_name: str, confirming: dict[s
         meta, columns, samples, contigs = _vcf_header(inputs[0])
         for source in inputs[1:]:
             _, _, other_samples, other_contigs = _vcf_header(source)
-            if sorted(samples) != sorted(other_samples) or contigs != other_contigs:
+            if sorted(samples) != sorted(other_samples) or contigs.keys() != other_contigs.keys():
                 raise ValueError("Input VCF files must use the same samples and contigs")
 
         declaration = ('##INFO=<ID=VariantCalledBy,Number=.,Type=String,'
@@ -138,7 +142,7 @@ def write_somatic_consensus(primary: Path, primary_name: str, confirming: dict[s
             stream.writelines((*meta, columns))
         names = (primary_name, *confirming)
         count = 0
-        for row, supporting in _consensus_rows(inputs):
+        for row, supporting in _consensus_rows(inputs, contigs):
             fields = {} if row[7] == "." else dict(
                 (key, value if equal else None) for key, equal, value in
                 (field.partition("=") for field in row[7].split(";")))

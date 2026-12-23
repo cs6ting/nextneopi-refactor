@@ -4,6 +4,7 @@ from array import array
 from contextlib import ExitStack
 from itertools import islice, zip_longest
 from math import floor, log10
+import os
 from pathlib import Path
 
 import pysam
@@ -54,6 +55,11 @@ def write_unaligned_bam(
         raise ValueError("Expected single-end FASTQ or two mate FASTQs")
     decoder = quality_decoder(fastq_quality_format(inputs))
     quality_table = bytes(decoder.get(value, 255) for value in range(256))
+    if os.environ.get("NEXTNEOPI_UBAM_ENGINE", "native") == "native":
+        from .native_ubam import try_paired_ubam
+
+        if try_paired_ubam(inputs, output, temporary, group, threads, sort_memory, quality_table):
+            return
     header = {"HD": {"VN": "1.6", "SO": "unsorted"},
               "RG": [{"ID": group, "SM": group, "LB": group, "PL": "ILLUMINA"}]}
     flags = (77, 141) if len(inputs) == 2 else (4,)

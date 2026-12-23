@@ -19,19 +19,20 @@ def allele_fraction(keys: list[str], sample: str) -> float | None:
 
 
 def classify(
-    row: str, min_tumor_freq: float, max_normal_freq: float, p_value: float,
+    row: str, min_tumor_freq: float, max_normal_freq: float, p_value: float, *, gatk_gathered: bool = False,
 ) -> tuple[str, bool] | None:
     fields = row.rstrip("\n").split("\t")
-    status, probability = "", 1.0
-    for entry in fields[7].split(";"):
-        key, _, value = entry.partition("=")
-        if key == "SS":
-            status = value
-        elif (key == "GPV" and status == "1") or (key in ("SPV", "PV") and status != "1"):
-            probability = float(value)
-    kind = _STATUS.get(status)
+    # VCF INFO fields are unordered. Resolve status before choosing the
+    # corresponding probability, preferring SPV to the generic PV fallback.
+    info = dict(entry.split("=", 1) for entry in fields[7].split(";") if "=" in entry)
+    kind = _STATUS.get(info.get("SS"))
     if kind is None:
         return None
+    # GATK GatherVcfs alphabetizes INFO before VarScan 2.4.6 processSomatic.
+    # In that stream GPV precedes SS, so the upstream parser has not yet
+    # seen the germline status and uses SPV. Standalone VCFs retain GPV.
+    use_gpv = kind == "Germline" and not gatk_gathered
+    probability = float(info.get("GPV", "1") if use_gpv else info.get("SPV", info.get("PV", "1")))
     keys = fields[8].split(":")
     normal, tumor = (allele_fraction(keys, sample) for sample in fields[9:11])
     if normal is None or tumor is None:
@@ -47,6 +48,7 @@ def classify(
 
 def process_somatic(
     source: Path, *, min_tumor_freq: float = 0.10, max_normal_freq: float = 0.05, p_value: float = 0.05,
+    gatk_gathered: bool = False,
 ) -> Path:
     """Write the six VarScan VCF outputs and return the high-confidence somatic VCF."""
     outputs = {(kind, high): source.with_name(f"{source.stem}.{kind}{'.hc' if high else ''}.vcf")
@@ -63,7 +65,7 @@ def process_somatic(
                         stream.write(row)
                     continue
                 try:
-                    decision = classify(row, min_tumor_freq, max_normal_freq, p_value)
+                    decision = classify(row, min_tumor_freq, max_normal_freq, p_value, gatk_gathered=gatk_gathered)
                 except (ValueError, IndexError) as error:
                     raise ValueError(f"{source}:{number}: invalid VarScan VCF record") from error
                 if decision is not None:

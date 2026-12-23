@@ -34,7 +34,7 @@ from .rna_workflow import pack_vcf
 from .strelka_depth import chromosome_depth
 from .strelka_evs import EVSModel
 from .strelka_shards import call_shard as call_strelka_shard
-from .strelka_shards import format_strelka_record
+from .strelka_shards import format_strelka_record, publish_blocks, shard_blocks
 from .task_graph import ArtifactTask, execute_artifacts, file_stamp
 from .transcript_consequences import annotate_small_variants
 from .variant_tranches import filter_tranches
@@ -263,13 +263,40 @@ def _strelka_depth_for_chromosome(normal, chrom):
         return chromosome_depth(source, chrom)
 
 
-def _call_strelka_segment(normal, tumor, fasta, bed, work, snv_model, indel_model, manta_vcf, segment, depth):
+def _call_strelka_segment(normal, tumor, fasta, bed, work, snv_model, indel_model, manta_vcf, segment, depth, block=None):
     chrom, index, start, end = segment
     directory = work / f"{chrom}_{index:04d}"
     snvs, indels = (directory / name for name in ("somatic.snvs.vcf.gz", "somatic.indels.vcf.gz"))
-    call_strelka_shard(normal, tumor, fasta, bed, chrom, start, end, snvs, indels, snv_model=snv_model,
-                       indel_model=indel_model, manta_vcf=manta_vcf, chromosome_depth=depth)
+    result = call_strelka_shard(normal, tumor, fasta, bed, chrom, start, end, snvs, indels, snv_model=snv_model,
+                                indel_model=indel_model, manta_vcf=manta_vcf, chromosome_depth=depth,
+                                **({"block": block} if block is not None else {}))
+    if block is not None:
+        return result
     return snvs, indels
+
+
+def _wes_strelka_schedule(pool, run, scheduled, bed, fasta, work, workers):
+    # Share the existing pool. Keep one result pair per original segment.
+    batches = {}
+    for rank, segment in enumerate(scheduled):
+        chrom, index, start, end = segment
+        batches[segment] = (shard_blocks(bed, chrom, start, end, workers)
+                            if rank < workers else (None,))
+    jobs = [(segment, block) for segment, groups in batches.items() for block in groups]
+    futures = [pool.submit(run, segment, None, block) for segment, block in jobs]
+    results = iter(futures)
+    completed = {}
+    for segment, groups in batches.items():
+        if groups == (None,):
+            completed[segment] = next(results).result()
+            continue
+        parts = [next(results).result() for _ in groups]
+        chrom, index, _, _ = segment
+        directory = work / f"{chrom}_{index:04d}"
+        paths = directory / "somatic.snvs.vcf.gz", directory / "somatic.indels.vcf.gz"
+        publish_blocks(fasta, *paths, parts)
+        completed[segment] = paths
+    return completed
 
 
 def strelka(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, wes: bool, manta_work: Path | None,
@@ -302,8 +329,11 @@ def strelka(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, we
             if pool is not None:
                 scheduled = (_strelka_longest_first(segments, bed) if bed is not None
                              else sorted(segments, key=lambda segment: segment[3] - segment[2], reverse=True))
-            shard_depths = (depths.get(segment[0]) for segment in scheduled)
-            completed = dict(zip(scheduled, submit(run, scheduled, shard_depths), strict=True))
+            if pool is not None and bed is not None and wes:
+                completed = _wes_strelka_schedule(pool, run, scheduled, bed, fasta, work, workers)
+            else:
+                shard_depths = (depths.get(segment[0]) for segment in scheduled)
+                completed = dict(zip(scheduled, submit(run, scheduled, shard_depths), strict=True))
         results = (completed[segment] for segment in segments)
         products = []
         for chrom, shard_group in groupby(zip(segments, results, strict=True), key=lambda item: item[0][0]):
@@ -362,8 +392,6 @@ def varscan(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, ou
     pileup_backend = pileup_engine(rt.options, "varscan", default="python")
     if filter_engine not in ("python", "varscan"):
         raise ValueError(f"Unknown VarScan fpfilter engine: {filter_engine}")
-    fasta = rt.path("fasta")
-    kinds = ("snp", "indel")
     scan = partial(_scan_varscan_shard, rt, work, normal, tumor, pileup_backend)
     workers = rt.options.get("variant_shard_workers", 1)
     if pileup_backend == "python" and workers > 1:
@@ -371,11 +399,21 @@ def varscan(rt: Runtime, case: str, tumor: Path, normal: Path, regions: Path, ou
             shards = list(pool.map(scan, intervals(regions)))
     else:
         shards = run_shards(rt, regions, scan)
+    finish_varscan(rt, case, tumor, shards, output, work)
+
+
+def finish_varscan(rt: Runtime, case: str, tumor: Path, shards: list[dict[str, Path]],
+                   output: Path, work: Path) -> None:
+    """Gather the called shards and apply the VarScan confidence and artifact filters."""
+    filter_engine = rt.options.get("varscan_fpfilter_engine", "python")
+    if filter_engine not in ("python", "varscan"):
+        raise ValueError(f"Unknown VarScan fpfilter engine: {filter_engine}")
+    fasta = rt.path("fasta")
     filtered = []
-    for kind in kinds:
+    for kind in ("snp", "indel"):
         merged = work / f"merged.{kind}.vcf"
-        merge_shards([shard[kind] for shard in shards], merged, fasta.with_suffix(".dict"))
-        high = process_somatic(merged)
+        merge_shards([shard[kind] for shard in shards], merged, fasta.with_suffix(".dict"), gatk_format=True)
+        high = process_somatic(merged, gatk_gathered=True)
         locations, readcounts, selected = (work / f"{kind}.{ext}" for ext in ("positions", "readcounts", "filtered.vcf"))
 
         def sites():
@@ -714,9 +752,11 @@ def realign(rt: Runtime, bam: Path, regions: Path, output: Path, work: Path) -> 
         else:
             with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
                 products = list(pool.map(run, shards))
-        gather_recalibrated_bams(Namespace(threads=rt.threads, memory=rt.memory, tmp=work / "tmp",
-                                           output=output, inputs=[str(path) for path in products],
-                                           coordinate_order_engine=coordinate_engine))
+        from .realign_gather import gather_realigned
+
+        gather_realigned(Namespace(threads=rt.threads, memory=rt.memory, tmp=work / "tmp",
+                                   output=output, inputs=[str(path) for path in products],
+                                   coordinate_order_engine=coordinate_engine))
         return
 
     def realign_shard(shard: Path) -> Path:

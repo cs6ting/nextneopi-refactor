@@ -3,9 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>原版病例报告 · nextNEOpi</title>
+  <title>已发布病例报告 · nextNEOpi</title>
   <link rel="stylesheet" href="/analysis.css">
+  <link rel="stylesheet" href="/evidence.css">
   <script src="/original.js" type="module"></script>
+  <script src="/evidence.js" type="module"></script>
 </head>
 <body>
   <header class="header">
@@ -16,8 +18,9 @@
   </header>
   <main class="shell">
     <section class="intro">
-      <h1 id="original-title">原版病例报告</h1>
-      <p id="original-source">正在读取 nextNEOpi 原版输出…</p>
+      <span class="demo">已发布病例</span>
+      <h1 id="original-title">病例报告</h1>
+      <p id="original-source">正在读取 nextNEOpi 分析结果…</p>
     </section>
     <p id="original-error" role="alert" class="message" hidden></p>
     <div id="original-report" class="original-report" hidden>
@@ -41,6 +44,7 @@
       </section>
       <section class="card" id="original-candidates">
         <h2>候选明细</h2>
+        <p class="muted">在候选行中选择“查看证据”，可核对筛选记录、字段出处并提问。</p>
         <form class="candidate-controls" id="original-search">
           <label>结果分支 <select id="original-branch"></select></label>
           <label>候选范围 <select id="original-kind"></select></label>

@@ -6,6 +6,7 @@ from pathlib import Path
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
 
+from .hla_order import configured_order, order_record, replay_order
 from .mixmhc_inputs import mixmhc_alleles, write_mixmhc_queries
 from .mixmhc_proteins import write_mixmhc_proteins
 from .mixmhc_reports import write_mixmhc_reports
@@ -88,7 +89,13 @@ def control_freec(rt: Runtime, case: str, sex: str, tumor: Path, normal: Path, o
 def mix_mhc(rt: Runtime, case: str, hla: Path, annotated: Path, phased: Path | None,
             junctions: Path | None, receipt: Path, work: Path) -> None:
     work.mkdir(parents=True, exist_ok=True)
-    alleles = mixmhc_alleles(hla, rt.path("mixmhc_alleles"))
+    # Different full-resolution calls can map to one two-field model.
+    alleles = list(dict.fromkeys(mixmhc_alleles(hla, rt.path("mixmhc_alleles"))))
+    order = configured_order(rt.options, case, "mixmhc")
+    if order is not None:
+        # Let the scorer break exact ties on unrounded ranks. Printed ranks
+        # are too coarse to reconstruct the winning allele afterwards.
+        alleles = replay_order(alleles, order, case, "mixmhc")
     (work / "alleles.txt").write_text("\n".join(alleles), encoding="utf-8")
     if not alleles:
         write_status(receipt, {"files": [], "reason": "No compatible HLA class II alleles"})
@@ -109,14 +116,24 @@ def mix_mhc(rt: Runtime, case: str, hla: Path, annotated: Path, phased: Path | N
         write_status(receipt, {"files": [], "reason": "No peptide queries"})
         return
     scores = work / "scores.tsv"
+    ties = {}
     if parameters := rt.paths.get("mixmhc_parameters"):
         from .mixmhc_native import score_file
 
-        score_file(parameters, query, scores, tuple(dict.fromkeys(alleles)))
+        score_file(parameters, query, scores, alleles, ties=ties)
     else:
-        rt.run("mixmhc", rt.path("mixmhc"), "-i", query, "-o", scores, "-a", *alleles, cwd=work)
+        from .mixmhc_ties import audit_ties
+
+        def score(source, target, names):
+            rt.run("mixmhc", rt.path("mixmhc"), "-i", source, "-o", target, "-a", *names, cwd=work)
+
+        score(query, scores, alleles)
+        ties = audit_ties(scores, alleles, score)
     branch = "splicing" if junctions else "canonical"
     all_scores, filtered = (receipt.parent / f"{case}_{branch}_mixMHC2pred_{kind}.tsv" for kind in ("all", "filtered"))
+    tie_path = receipt.parent / f"{case}_{branch}_mixMHC2pred.hla-ties.json"
     write_mixmhc_reports(scores, peptides, all_scores, filtered, annotated=annotated, tumor=f"{case}_tumor",
-                         normal=f"{case}_normal", junctions=junctions)
-    write_status(receipt, {"files": [str(all_scores), str(filtered)]})
+                         normal=f"{case}_normal", junctions=junctions, ties=ties, ties_output=tie_path)
+    write_status(receipt, {"files": [str(all_scores), str(filtered), str(tie_path)],
+                           "hla_model_order": order_record(alleles, case, "mixmhc"),
+                           "hla_ties_by_query_1based": ties})

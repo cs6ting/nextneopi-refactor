@@ -12,6 +12,7 @@ from shutil import copyfile
 from statistics import median
 from struct import Struct
 
+from .hla_ties import PVAC_FIELDS, pvac_group, tie_report
 from .candidate_filter import LOCUS, TSL, TSL_ORDER, Settings, load_allele_cutoffs, passes_anchor_check
 
 
@@ -164,15 +165,22 @@ def _transcript_priority(row, settings=_BINDING, *, el_only=False):
             row.get("Problematic Positions", "None") != "None", not el_only and not passes_anchor_check(row, settings))
 
 
-def _representative(rows, settings=_BINDING, *, presentation=None):
+def _representative(rows, settings=_BINDING, *, presentation=None, ties=None):
     candidates = [row for row in rows if row["Biotype"] == "protein_coding"] or rows
     candidates = [row for row in candidates if TSL_ORDER[row[TSL]] <= settings.max_tsl] or candidates
     candidates = [row for row in candidates if row.get("Problematic Positions", "None") == "None"] or candidates
-    if presentation is not None:
-        return min(candidates, key=lambda row: (presentation[id(row)].rank, TSL_ORDER[row[TSL]],
-                                               -int(row["Transcript Length"])))
-    candidates = [row for row in candidates if passes_anchor_check(row, settings)] or candidates
-    return min(candidates, key=lambda row: (_score(row, settings.score), TSL_ORDER[row[TSL]], -int(row["Transcript Length"])))
+    if presentation is None:
+        candidates = [row for row in candidates if passes_anchor_check(row, settings)] or candidates
+
+    def priority(row):
+        score = presentation[id(row)].rank if presentation is not None else _score(row, settings.score)
+        return score, TSL_ORDER[row[TSL]], -int(row["Transcript Length"])
+
+    lead = min(candidates, key=priority)
+    if ties is not None:
+        best = priority(lead)
+        ties.extend(row for row in candidates if priority(row) == best)
+    return lead
 
 
 def _included(rows, lead, settings=_BINDING, *, threshold=5000, limit=15, presentation=None):
@@ -396,7 +404,7 @@ def write_aggregate_candidates(source: Path, output: Path, *, tumor_purity: floa
                                metrics_output: Path | None = None, allele_cutoffs: Path | None = None,
                                settings: Settings = _BINDING, inclusion_threshold=5000, inclusion_limit=15,
                                allele_expression_threshold=2.5, anchor_contribution_threshold=0.8,
-                               el_only: bool | None = None) -> int:
+                               el_only: bool | None = None, ties_output: Path | None = None) -> int:
     """Write the mutation-summary TSV from scored inputs and return its row count."""
     if not 0 < tumor_purity <= 1:
         raise ValueError("Tumor purity must be in (0, 1]")
@@ -450,12 +458,24 @@ def write_aggregate_candidates(source: Path, output: Path, *, tumor_purity: floa
             metrics.update(el_only=True, el_methods=list(methods), use_allele_specific_binding_thresholds=False,
                            allele_specific_anchors=False)
     results = []
+    tie_groups = {}
+    membership = {}
     for key, peptides in sorted(by_mutation.items()):
         if el_ranks is not None:
             peptides = [peptide for peptide in peptides if el_ranks[id(peptide)].available]
             if not peptides:
                 continue
-        lead = _representative(peptides, settings, presentation=el_ranks)
+        tied = [] if ties_output is not None else None
+        lead = _representative(peptides, settings, presentation=el_ranks, ties=tied)
+        if tied and len({p["HLA Allele"] for p in tied}) > 1:
+            locus = "-".join(map(str, key))
+            if locus in membership:
+                raise ValueError("Ambiguous aggregate locus ID")
+            membership[locus] = pvac_group(tied)
+            tie_groups[locus] = [
+                {field: p[field] for field in ("HLA Allele", "Index", "MT Epitope Seq", "Transcript")}
+                for p in tied
+            ]
         evidence = el_ranks[id(lead)] if el_ranks is not None else None
         included = _included(peptides, lead, settings, threshold=inclusion_threshold, limit=inclusion_limit,
                              presentation=el_ranks)
@@ -502,6 +522,11 @@ def write_aggregate_candidates(source: Path, output: Path, *, tumor_purity: floa
     if metrics_output is not None:
         with metrics_output.open("w", encoding="utf-8") as stream:
             json.dump(metrics, stream, indent=2, allow_nan=False)
+    if ties_output is not None:
+        with ties_output.open("w", encoding="utf-8") as stream:
+            report = tie_report(PVAC_FIELDS, membership)
+            report.update(selection="first", ordered_ties=tie_groups)
+            json.dump(report, stream, indent=2)
     return len(results)
 
 

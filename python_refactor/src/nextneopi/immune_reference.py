@@ -1,7 +1,7 @@
 """Read human MiXCR references from their RepSeq.io library."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from gzip import GzipFile, open as open_gzip
 import json
 from pathlib import Path, PurePosixPath
@@ -35,6 +35,12 @@ class Segment:
     sequence: str
     anchor: int | None
     points: tuple[tuple[str, int], ...] = ()
+    # A TRAV/DV gene retains both loci even when only one is indexed.
+    declared_chains: frozenset[str] = field(default=frozenset(), compare=False)
+
+    @property
+    def chains(self):
+        return self.declared_chains or frozenset((self.chain,))
 
 
 def _sequence_fragments(libraries):
@@ -80,12 +86,13 @@ def _feature_ranges(kind, points, feature):
         if feature.startswith("VRegion"):
             return [(coding, stop)]
         if feature.startswith("VTranscript"):
-            first = points.get("L1Begin", coding) if "Without5UTR" in feature else points.get("UTR5Begin", coding)
-            if "L1End" in points and "L2Begin" in points and first < points["L1End"] <= points["L2Begin"] < stop:
+            first = points.get("L1Begin" if "Without5UTR" in feature else "UTR5Begin")
+            if (first is not None and "L1End" in points and "L2Begin" in points
+                    and first < points["L1End"] <= points["L2Begin"] < stop):
                 return [(first, points["L1End"]), (points["L2Begin"], stop)]
-            return [(coding, stop)]
+            return []
         if feature.startswith("VGene"):
-            return [(points.get("UTR5Begin", points.get("L1Begin", coding)), stop)]
+            return [(points["UTR5Begin"], stop)] if "UTR5Begin" in points else []
         raise ValueError(f"Unsupported RepSeq.io variable feature {feature!r}")
     if kind == "D" and {"DBegin", "DEnd"} <= points.keys():
         return [(points["DBegin"], points["DEnd"])]
@@ -140,8 +147,7 @@ def _apply_allele_edits(bases, points, start_name, stop_name, edits):
     return "".join(updated), points
 
 
-def _gene_segment(gene, fragments, variable_feature):
-    kind = gene["geneType"]
+def _gene_points(gene):
     allele = gene.get("alleleInfo")
     anchors = gene["anchorPoints"] if allele is None else allele["originalAnchorPoints"]
     points = {name: coordinate for name, coordinate in anchors.items()
@@ -149,6 +155,34 @@ def _gene_segment(gene, fragments, variable_feature):
     for expected, alternate in _POINT_ALIASES:
         if expected not in points and alternate in points:
             points[expected] = points[alternate]
+    return points
+
+
+def _variable_feature(genes, requested, report=None):
+    # CommandAlign.alignerParameters decides once for all selected primary V
+    # genes. A missing leader on one gene does not justify shortening that gene.
+    total = missing = recoverable = 0
+    for gene in genes:
+        if gene["geneType"] != "V":
+            continue
+        total += 1
+        points = _gene_points(gene)
+        if points.get("FR1Begin", 0) > points.get("VEnd", 0):
+            points = {key: -value for key, value in points.items()}
+        if not _feature_ranges("V", points, requested):
+            missing += 1
+            recoverable += bool(_feature_ranges("V", points, "VRegion"))
+    if report is not None:
+        report.update(v_genes=total, missing_requested_v_feature=missing, recoverable_v_region=recoverable)
+    if not requested.startswith("VRegion") and missing * 10 > total * 9 and recoverable * 5 > missing * 4:
+        return "VRegionWithP" if requested.endswith("WithP") else "VRegion"
+    return requested
+
+
+def _gene_segment(gene, fragments, variable_feature, *, diversity_feature="DRegionWithP", joining_feature="JRegionWithP"):
+    kind = gene["geneType"]
+    allele = gene.get("alleleInfo")
+    points = _gene_points(gene)
     start_name, stop_name = _REGION_POINTS[kind]
     if start_name not in points or stop_name not in points:
         return None
@@ -175,11 +209,11 @@ def _gene_segment(gene, fragments, variable_feature):
         if kind not in {"V", "J"}:
             raise ValueError(f"RepSeq.io allele edits are unsupported for {kind} segments")
         bases, projected = _apply_allele_edits(bases, projected, start_name, stop_name, edits)
-    if kind == "D":
+    if kind == "D" and diversity_feature == "DRegionWithP":
         # DRegionWithP uses the full reverse-complemented D region on both sides.
         left = right = bases.translate(COMPLEMENT)[::-1]
     else:
-        left = bases[:20].translate(COMPLEMENT)[::-1] if kind == "J" else ""
+        left = bases[:20].translate(COMPLEMENT)[::-1] if kind == "J" and joining_feature == "JRegionWithP" else ""
         right = ""
         if kind == "V" and variable_feature.endswith("WithP"):
             right = bases[-20:].translate(COMPLEMENT)[::-1]
@@ -196,18 +230,24 @@ def _gene_segment(gene, fragments, variable_feature):
     return left + bases + right, anchor, tuple(projected.items())
 
 
-def _read_library(path):
+def _read_library(path, library_name="default"):
     if path.suffix == ".jar":
         with ZipFile(path) as archive:
-            members = [name for name in archive.namelist() if "libraries" in PurePosixPath(name).parts[:-1]
-                       and name.endswith((".json", ".json.gz"))]
-            defaults = [name for name in members if PurePosixPath(name).name.lower().startswith(("repseqio", "default"))]
-            chosen = defaults or members
-            if "libraries/default.alias" in archive.namelist():
-                alias = archive.read("libraries/default.alias").decode("utf-8").strip()
-                chosen = [name for name in members if PurePosixPath(name).name in {f"{alias}.json", f"{alias}.json.gz"}]
+            members = [name for name in archive.namelist() if name.endswith((".json", ".json.gz"))
+                       and "libraries" in PurePosixPath(name).parts[:-1]]
+            # Resolve a requested alias or exact name before falling back to
+            # the single bundled default in archives without a default.alias.
+            alias = f"libraries/{library_name}.alias"
+            target = library_name
+            if alias in archive.namelist():
+                target = archive.read(alias).decode("utf-8").strip()
+                target = re.sub(r"\.json(?:\.gz)?$", "", target)
+            chosen = [name for name in members if PurePosixPath(name).name in {f"{target}.json", f"{target}.json.gz"}]
+            if not chosen and library_name == "default" and alias not in archive.namelist():
+                defaults = [name for name in members if PurePosixPath(name).name.lower().startswith(("repseqio", "default"))]
+                chosen = defaults or members
             if len(chosen) != 1:
-                raise ValueError(f"Specify the desired compiled RepSeq.io JSON from {path}")
+                raise ValueError(f"Specify the desired compiled RepSeq.io JSON for {library_name!r} from {path}")
             with archive.open(chosen[0]) as data:
                 if chosen[0].endswith(".gz"):
                     with GzipFile(fileobj=data) as stream:
@@ -229,9 +269,10 @@ def _gene_chains(gene):
     return sorted(chains)
 
 
-def load_repseqio(path: Path, variable_feature: str, *, align_constant: bool):
+def load_repseqio(path: Path, variable_feature: str, *, align_constant: bool, chains=None,
+                  library_name="default", diversity_feature="DRegionWithP", joining_feature="JRegionWithP", report=None):
     """Read human loci from compiled JSON, linked local FASTA, or a MiXCR archive."""
-    root = _read_library(path)
+    root = _read_library(path, library_name)
     libraries = root if isinstance(root, list) else [root]
     human = [library for library in libraries if library.get("taxonId") == 9606]
     if not human:
@@ -239,14 +280,34 @@ def load_repseqio(path: Path, variable_feature: str, *, align_constant: bool):
     shared = [library for library in libraries if "taxonId" not in library]
     fragments = _sequence_fragments(shared + human)
     fasta_cache = {}
-    for library in human:
-        for gene in library["genes"]:
-            # The default alignment library uses the reference allele for each gene.
-            if gene.get("type") == "alternative":
-                continue
-            if gene["geneType"] == "C" and not align_constant:
-                continue
-            sequence = sorted(_base_fragments(gene["baseSequence"], fragments, fasta_cache, path))
-            if parsed := _gene_segment(gene, sequence, variable_feature):
-                for chain in _gene_chains(gene):
-                    yield Segment(gene["name"], chain, gene["geneType"], *parsed)
+    genes = [gene for library in human for gene in library["genes"]
+             if gene.get("type") != "alternative"
+             and (gene["geneType"] != "C" or align_constant)
+             and (chains is None or not chains.isdisjoint(_gene_chains(gene)))]
+    if report is not None:
+        report.update(source="archive" if path.suffix == ".jar" else "repseqio",
+                      taxon_id=9606, requested_v_feature=variable_feature, selected_genes=len(genes),
+                      missing_feature_or_anchor=0, wildcard_genes=0,
+                      excluded_by_function={"functional": 0, "nonfunctional": 0, "unspecified": 0})
+    variable_feature = _variable_feature(genes, variable_feature, report)
+    if report is not None:
+        report["effective_v_feature"] = variable_feature
+        report["features"] = {"V": variable_feature, "D": diversity_feature, "J": joining_feature}
+        if align_constant:
+            report["features"]["C"] = "CExon1"
+    for gene in genes:
+        sequence = sorted(_base_fragments(gene["baseSequence"], fragments, fasta_cache, path))
+        parsed = _gene_segment(gene, sequence, variable_feature, diversity_feature=diversity_feature,
+                               joining_feature=joining_feature)
+        # CommandAlign counts exclusions per gene, before expanding TRAD loci.
+        # Leave function unspecified when absent in the source annotation.
+        if report is not None and (not parsed or "N" in parsed[0]):
+            report["wildcard_genes" if parsed else "missing_feature_or_anchor"] += 1
+            functional = gene.get("isFunctional")
+            category = "functional" if functional is True else "nonfunctional" if functional is False else "unspecified"
+            report["excluded_by_function"][category] += 1
+        if parsed:
+            loci = _gene_chains(gene)
+            for chain in loci:
+                if chains is None or chain in chains:
+                    yield Segment(gene["name"], chain, gene["geneType"], *parsed, declared_chains=frozenset(loci))

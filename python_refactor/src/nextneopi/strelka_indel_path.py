@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import exp, log, log1p
+import sys
 
 import numpy as np
 from scipy.special import bdtrc, gammainc, gammaincinv
@@ -351,8 +352,24 @@ def mismatch_offsets(sequence: bytes, reference: bytes):
         changes &= ~(255 << (8 * offset))
 
 
+def _matched_sum(bases, qualities):
+    score = 0.0
+    for i in range(len(bases)):
+        if _CANONICAL[bases[i]]:
+            score += _MATCH[min(93, qualities[i])]
+    return score
+
+
+# CPython 3.12 introduced compensated summation. Keep its native sum there.
+_fast_match_sum = (njit(cache=True, nogil=True)(_matched_sum)
+                   if njit is not None and sys.implementation.name == "cpython" and sys.version_info < (3, 12)
+                   else None)
+
+
 @lru_cache(maxsize=4096)
 def _perfect_match_score(bases: bytes, qualities: bytes) -> float:
+    if _fast_match_sum is not None and len(bases) == len(qualities):
+        return _fast_match_sum(bases, qualities)
     return sum(_MATCH[min(93, quality)] for base, quality in zip(bases, qualities, strict=True) if base in _BASES)
 
 
@@ -624,16 +641,29 @@ def support_class(scores: tuple[float, ...], called_bases: int, tier2: bool) -> 
     return classify_support(allele_posteriors(scores, called_bases, tier2))
 
 
-def read_grid(scores: tuple[float, float], fractions: np.ndarray, read_length: int,
-              called_bases: int, flank: int, deleted: int, inserted: int, tier2: bool) -> np.ndarray:
-    """Marginalize allele and mapping state, with the breakpoint opportunity correction."""
-    opportunity = max(0, read_length + 1 - 2 * flank)
+def _log_weights(fractions, opportunity, deleted, inserted):
     alt = fractions
     if opportunity:
         ref_weight = (1 - fractions) * (opportunity + min(deleted, opportunity))
         alt_weight = fractions * (opportunity + min(inserted, opportunity))
         alt = alt_weight / (ref_weight + alt_weight)
     with np.errstate(divide="ignore"):
-        evidence = np.logaddexp(scores[0] + np.log1p(-alt), scores[1] + np.log(alt))
+        return np.log1p(-alt), np.log(alt)
+
+
+@lru_cache(maxsize=2048)
+def _grid_weights(encoded, opportunity, deleted, inserted):
+    return _log_weights(np.frombuffer(encoded, dtype=np.float64), opportunity, deleted, inserted)
+
+
+def read_grid(scores: tuple[float, float], fractions: np.ndarray, read_length: int,
+              called_bases: int, flank: int, deleted: int, inserted: int, tier2: bool) -> np.ndarray:
+    """Marginalize allele and mapping state, with the breakpoint opportunity correction."""
+    opportunity = max(0, read_length + 1 - 2 * flank)
+    if fractions.ndim == 1 and fractions.dtype == np.float64 and len(fractions) <= 64:
+        ref_log, alt_log = _grid_weights(fractions.tobytes(), opportunity, deleted, inserted)
+    else:
+        ref_log, alt_log = _log_weights(fractions, opportunity, deleted, inserted)
+    evidence = np.logaddexp(scores[0] + ref_log, scores[1] + alt_log)
     result = np.logaddexp(evidence + _MAPPING_PRIOR, called_bases * log(0.25 if tier2 else 0.5))
     return result - result.max()

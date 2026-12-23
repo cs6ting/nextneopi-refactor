@@ -1,8 +1,11 @@
 """Score and project single-indel consensuses within one local realignment window."""
 
+from array import array
 from dataclasses import dataclass
 
 import numpy as np
+
+from .dna_native import native_scores
 
 try:
     from numba import njit
@@ -46,7 +49,7 @@ class Indel:
 class LocalRead:
     position: int
     sequence: bytes
-    qualities: tuple[int, ...]
+    qualities: tuple[int, ...] | bytes
     cigar: tuple[tuple[int, int], ...]
     duplicate: bool = False
 
@@ -119,6 +122,11 @@ _compiled_offset = njit(cache=True, nogil=True)(_best_offset) if njit is not Non
 
 
 def best_offset(read: LocalRead, alternate: bytes) -> tuple[int, int]:
+    if isinstance(read.qualities, bytes):
+        native = native_scores()
+        if native is not None:
+            return native.best(alternate, read.sequence, read.qualities, read.position)
+        return _best_offset(read.sequence, read.qualities, alternate, read.position)
     if _compiled_offset is not None:
         return _compiled_offset(read.sequence, np.asarray(read.qualities, dtype=np.int64), alternate, read.position)
     return _best_offset(read.sequence, read.qualities, alternate, read.position)
@@ -192,19 +200,26 @@ def _project(pos: int, length: int, indel: Indel, original_position: int | None 
 
 
 def _entropy_reduced(reference: bytes, reads, improvements, threshold: float) -> bool:
-    old_total = [0] * len(reference)
-    old_err = [0] * len(reference)
-    new_total = [0] * len(reference)
-    new_err = [0] * len(reference)
+    native = native_scores()
+    if native is None:
+        old_total, old_err, new_total, new_err = ([0] * len(reference) for _ in range(4))
+    else:
+        n = len(reference)
+        totals = array("q", [0]) * (4 * n)
+        old_total, old_err, new_total, new_err = (memoryview(totals)[i*n:(i+1)*n] for i in range(4))
     for i, read, *_ in reads:
         if sum(op in MATCH for op, _ in read.cigar) > 1:
+            continue
+        placement = improvements.get(i, Placement(read.position, read.cigar))
+        if (native is not None and isinstance(read.qualities, bytes) and len(placement.cigar) == 1
+                and placement.cigar[0][0] in MATCH and placement.cigar[0][1] == len(read.sequence)):
+            native.accumulate(reference, read.sequence, read.qualities, read.position, placement.position, totals)
             continue
         for pos, (base, quality) in enumerate(zip(read.sequence, read.qualities, strict=True), read.position):
             if not 0 <= pos < len(reference):
                 break
             old_total[pos] += quality
             old_err[pos] += quality if base != reference[pos] else 0
-        placement = improvements.get(i, Placement(read.position, read.cigar))
         for pos, base, quality in _matched_bases(read, placement):
             if 0 <= pos < len(reference):
                 new_total[pos] += quality
@@ -224,6 +239,7 @@ def _entropy_reduced(reference: bytes, reads, improvements, threshold: float) ->
 def choose_realignment(reference: bytes, reads, known=(), *, lod=5.0, maximum_move=200, entropy=0.15,
                        known_only=False) -> WindowDecision:
     """Return the selected candidate and rewrites indexed by the input read order."""
+    native = native_scores()
     candidates = {}
     for indel in known:
         if (0 <= indel.position < len(reference) and indel.deleted >= 0
@@ -237,13 +253,20 @@ def choose_realignment(reference: bytes, reads, known=(), *, lod=5.0, maximum_mo
         if not read.cigar or len(read.sequence) != len(read.qualities) or read.position < 0:
             continue
         core, leading, trailing = _unclip(read)
-        raw = _ungapped(core.sequence, core.qualities, reference, core.position, 2**31 - 1)
+        aligned = None
+        if native is not None and isinstance(core.qualities, bytes):
+            raw, simple = native.scores(reference, core.sequence, core.qualities, core.position)
+            if len(core.cigar) == 1 and core.cigar[0][0] in MATCH and core.cigar[0][1] == len(core.sequence):
+                aligned = simple
+        else:
+            raw = _ungapped(core.sequence, core.qualities, reference, core.position, 2**31 - 1)
         if not raw:
             continue
         if not core.duplicate:
             original += raw
-        aligned = sum(quality for pos, base, quality in _matched_bases(core, Placement(core.position, core.cigar))
-                      if 0 <= pos < len(reference) and base != reference[pos])
+        if aligned is None:
+            aligned = sum(quality for pos, base, quality in _matched_bases(core, Placement(core.position, core.cigar))
+                          if 0 <= pos < len(reference) and base != reference[pos])
         mismatched.append((index, core, raw, aligned))
         clips[index] = leading, trailing, read
         if not known_only and (indel := _read_indel(core, reference, read.sequence)) is not None:

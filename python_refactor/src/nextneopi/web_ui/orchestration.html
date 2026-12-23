@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>流程编排 · nextNEOpi</title>
+  <link rel="stylesheet" href="/analysis.css">
+  <link rel="stylesheet" href="/orchestration.css">
+  <link rel="stylesheet" href="/blind-review.css">
+  <script src="/orchestration.js" type="module"></script>
+</head>
+<body class="workbench workspace-orchestration" data-workspace-view="overview">
+  <aside class="workbench-sidebar">
+    <a class="workbench-brand" href="/">
+      <span class="workbench-mark" aria-hidden="true">N</span>
+      <span><strong>nextNEOpi</strong><small>分析工作台</small></span>
+    </a>
+    <nav class="workbench-nav" aria-label="主导航">
+      <a href="/workbench">← 科研工作台</a>
+      <p class="workbench-nav-label">病例分析</p>
+      <a href="/reports" data-workspace-link="home">分析首页</a>
+      <a href="/reports#published" data-workspace-link="reports">病例报告</a>
+      <a href="/reports#analysis-history" data-workspace-link="history">分析记录</a>
+      <p class="workbench-nav-label">流程与证据</p>
+      <a href="/orchestration" data-workspace-link="overview" aria-current="page">流程编排</a>
+      <a href="/orchestration?view=tasks" data-workspace-link="tasks">流程任务图</a>
+      <a href="/orchestration?view=research" data-workspace-link="research">任务调研</a>
+      <a href="/orchestration?view=acceptance" data-workspace-link="acceptance">本地验收</a>
+      <a href="/orchestration?view=blind" data-workspace-link="blind">验收盲测</a>
+    </nav>
+    <div class="workbench-local"><span aria-hidden="true"></span>本地工作区</div>
+  </aside>
+
+  <main class="shell orchestration">
+    <header class="workspace-heading">
+      <div>
+        <h1 id="page-title">流程编排</h1>
+        <p id="workspace-description">查看历史编排、调研依据与待核查项。</p>
+      </div>
+      <a class="primary workspace-primary" id="new-plan-link" href="/orchestration?view=plan">新建编排</a>
+    </header>
+    <nav class="workspace-tabs" aria-label="编排工作区">
+      <a href="/orchestration" data-view-tab="overview" aria-current="page">概览</a>
+      <a href="/orchestration?view=plan" data-view-tab="plan">编排与复核</a>
+      <a href="/orchestration?view=tasks" data-view-tab="tasks">任务图</a>
+      <a href="/orchestration?view=research" data-view-tab="research">任务调研</a>
+      <a href="/orchestration?view=acceptance" data-view-tab="acceptance">本地验收</a>
+      <a href="/orchestration?view=blind" data-view-tab="blind">验收盲测</a>
+    </nav>
+    <section id="research-metrics" class="workspace-metrics" aria-label="资料快照统计" hidden></section>
+    <p id="research-meta" class="muted workspace-meta" hidden></p>
+    <p id="orch-boundary" class="orch-boundary" hidden>根据目标生成计划，复核已提供的证据。此界面不启动生信计算，未配置模型时使用规则。</p>
+    <ol class="orch-flow" id="orch-flow" aria-label="编排节点" hidden>
+      <li><span class="orch-step-mark" aria-hidden="true"></span><strong>编排计划</strong><small>未开始</small></li>
+      <li><span class="orch-step-mark" aria-hidden="true"></span><strong>等待证据</strong><small>未开始</small></li>
+      <li><span class="orch-step-mark" aria-hidden="true"></span><strong>规则核对</strong><small>未开始</small></li>
+      <li><span class="orch-step-mark" aria-hidden="true"></span><strong>分析建议</strong><small>未开始</small></li>
+    </ol>
+
+    <details class="card workflow-map" id="workflow-map" hidden>
+      <summary><strong>流程任务图</strong><span class="muted" id="map-count"></span></summary>
+      <p id="map-version" class="muted"></p>
+      <div class="map-controls">
+        <input type="search" id="map-search" aria-label="搜索任务" placeholder="搜索任务名、编号或方法，如 Arriba">
+        <select id="map-stage" aria-label="筛选阶段"></select>
+        <label class="orch-check"><input id="map-compare" type="checkbox"> 仅看已关联对照的节点</label>
+      </div>
+      <div class="map-body">
+        <div>
+          <p id="map-total" class="muted orch-caption" role="status"></p>
+          <div id="map-list" role="group" aria-label="流程任务"></div>
+        </div>
+        <section id="map-detail" aria-label="任务关系" aria-live="polite"></section>
+      </div>
+    </details>
+
+    <div class="orch-notice" id="orch-notice" data-tone="info">
+      <p id="orch-message" role="status" aria-live="polite">正在读取编排配置…</p>
+      <button class="secondary" id="orch-retry" type="button" hidden>刷新</button>
+    </div>
+
+    <p id="map-unavailable" class="card muted" hidden>暂无可用的任务图。</p>
+    <section id="blind-view" hidden aria-label="Codex 验收盲测">
+      <p id="blind-message" role="status">正在读取已封存的盲测结果…</p>
+    </section>
+
+    <section id="research-view" hidden aria-labelledby="research-title">
+      <div class="workspace-section-heading">
+        <h2 id="research-title">任务调研</h2>
+        <a id="research-export" class="secondary workspace-secondary" href="/api/research/export.csv" download hidden>导出 CSV</a>
+      </div>
+      <p id="research-message" class="card muted" role="status">正在读取本地资料快照…</p>
+      <div id="research-content" hidden>
+        <div class="card research-filters" role="group" aria-label="任务筛选">
+          <label>搜索任务或仓库<input id="research-query" type="search" placeholder="如 Arriba、任务编号或仓库名"></label>
+          <label>阶段<select id="research-stage"><option value="">全部阶段</option></select></label>
+          <label>验收范围<select id="research-status">
+            <option value="">全部</option><option value="attention">待核查</option><option value="verified">限定范围通过</option>
+          </select></label>
+        </div>
+        <div class="research-layout">
+          <section id="research-list-panel" class="card research-list-panel" aria-labelledby="research-list-title">
+            <h3 id="research-list-title">任务列表</h3>
+            <p id="research-count" class="muted" role="status"></p>
+            <ul id="research-list" class="workspace-list"></ul>
+          </section>
+          <section id="research-detail" class="card research-detail" aria-label="任务详情"></section>
+        </div>
+        <section id="research-insights" class="card research-insights" hidden></section>
+      </div>
+    </section>
+
+    <div class="orch-layout" id="orch-layout">
+      <section id="workspace-overview" class="card workspace-overview" aria-labelledby="overview-title">
+        <div class="orch-heading">
+          <h2 id="overview-title">优先核查</h2>
+          <a href="/orchestration?view=acceptance">查看本地验收</a>
+        </div>
+        <p id="overview-status" class="muted" role="status">正在读取本地资料快照…</p>
+        <ul class="workspace-list" id="overview-attention"></ul>
+        <a class="workspace-report-link" href="/orchestration?view=blind">对照 Codex 盲测与历史结论 <span aria-hidden="true">→</span></a>
+        <a class="workspace-report-link" href="/reports#published">查看已发布病例报告 <span aria-hidden="true">→</span></a>
+      </section>
+      <div class="orch-main" id="orch-main" hidden>
+        <section class="card" aria-labelledby="configure-title">
+          <div class="orch-heading">
+            <h2 id="configure-title">生成编排计划</h2>
+            <span class="orch-pill" id="configuration-mode" hidden></span>
+          </div>
+          <form id="plan-form">
+            <fieldset id="plan-fields" disabled>
+              <div class="orch-pickers">
+                <div>
+                  <label class="orch-field" for="orch-module">分析模块</label>
+                  <select id="orch-module" name="module" required></select>
+                  <p id="module-scope" class="muted orch-caption" hidden></p>
+                </div>
+                <div id="method-options" hidden>
+                  <label class="orch-field" for="comparison-choice">方法组合</label>
+                  <select id="comparison-choice"></select>
+                  <p id="comparison-note" class="muted orch-caption"></p>
+                </div>
+              </div>
+              <section id="module-research" class="orch-research-advice" aria-label="Codex 调研建议" hidden></section>
+              <label class="orch-field" for="orch-goal">分析目标</label>
+              <textarea id="orch-goal" name="goal" rows="3" required aria-describedby="goal-hint"
+                        placeholder="例如：对照各方法对同一病例的结果，优先找出需要复核的分歧"></textarea>
+              <p class="muted orch-caption" id="goal-hint">1 至 300 字。请勿填写患者身份信息。</p>
+              <div class="orch-actions orch-plan-actions">
+                <label class="orch-check"><input id="orch-demo" name="demo" type="checkbox" checked> 使用演示记录</label>
+                <label id="scenario-field" hidden>合成情景
+                  <select id="demo-scenario">
+                    <option value="mixed">有分歧和缺项</option>
+                    <option value="matched">全部匹配参考</option>
+                  </select>
+                </label>
+                <button class="primary" type="submit">生成计划</button>
+              </div>
+            </fieldset>
+          </form>
+        </section>
+
+        <section class="card orch-session" id="orch-session" aria-labelledby="session-title" hidden>
+          <div class="orch-heading">
+            <h2 id="session-title" tabindex="-1"></h2>
+            <span class="orch-pill" id="session-state"></span>
+          </div>
+          <p id="session-goal" class="muted"></p>
+          <section id="session-agents" aria-label="两个 Agent 的决策" tabindex="-1" hidden></section>
+          <div id="plan-content"></div>
+          <section class="orch-section" id="orch-submit-evidence" aria-labelledby="evidence-action-title">
+            <h3 id="evidence-action-title">证据复核</h3>
+            <p class="muted" id="evidence-instructions"></p>
+            <div class="orch-actions">
+              <button class="secondary" type="button" id="download-template">下载证据模板</button>
+              <button class="secondary" type="button" id="download-benchmark" hidden>下载含参考标签的模板</button>
+              <button class="secondary" type="button" id="export-review" hidden>导出复核记录</button>
+              <button class="secondary" type="button" id="close-session" hidden>结束编排</button>
+            </div>
+            <form id="review-form" hidden>
+              <div id="file-field" hidden>
+                <label class="orch-field" for="evidence-file">标准化 JSON</label>
+                <input id="evidence-file" type="file" accept=".json,application/json" aria-describedby="evidence-file-hint">
+                <p class="muted orch-caption" id="evidence-file-hint">最多 512 KiB、500 个不同事件。缺项或 null 为无法评估，false 为未检出，数字 0 为有效值。</p>
+                <details class="orch-guide">
+                  <summary>如何填写证据模板</summary>
+                  <p>每种方法填写相同的脱敏病例编号 case_id 和比较口径 scope，分别记录方法版本 version。请在口径里注明参考版本、事件编号定义和单位。</p>
+                  <p>在 calls 中按相同事件编号填写结果。补交时须保留上轮所有事件。</p>
+                  <p>如有独立标注，可选用含 reference 的模板，在 source 记录标签来源。第一轮提交后参考内容固定。未标注的事件不会被当成阴性。</p>
+                  <code id="calls-example"></code>
+                </details>
+              </div>
+              <div class="orch-actions"><button class="primary" id="submit-evidence" type="submit">提交复核</button></div>
+            </form>
+          </section>
+          <section class="orch-section" id="review-result" aria-labelledby="review-title" hidden>
+            <div class="orch-heading">
+              <h3 id="review-title" tabindex="-1">规则核对结果</h3>
+              <span class="orch-pill" id="review-verdict"></span>
+            </div>
+            <div id="review-overview"></div>
+            <section class="orch-benchmark" id="benchmark" hidden></section>
+            <section class="orch-advice" aria-labelledby="advice-title">
+              <h4 id="advice-title">分析建议</h4>
+              <div id="review-advice"></div>
+            </section>
+            <div class="orch-heading orch-evidence-heading">
+              <h4>逐条证据</h4>
+              <label for="evidence-filter">按状态 <select id="evidence-filter"><option value="">全部</option></select></label>
+            </div>
+            <div id="evidence-rows"></div>
+          </section>
+        </section>
+      </div>
+
+      <aside class="card orch-history" aria-labelledby="history-title">
+        <h2 id="history-title">编排记录</h2>
+        <p class="muted orch-caption" id="history-empty">正在读取最近记录…</p>
+        <div id="preview-guide" hidden>
+          <h3>第一次体验</h3>
+          <ol class="orch-list">
+            <li>选择两种或三种方法，点击「生成计划」。</li>
+            <li>在计划下方点「复核演示记录」。</li>
+            <li>展开 DEMO-1，看看为什么方法一致仍需要复核。</li>
+          </ol>
+        </div>
+        <ul id="session-list" class="orch-history-list"></ul>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

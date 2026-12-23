@@ -19,9 +19,12 @@ let currentState = null;
 let revision = 0;
 let timer;
 let examples = [];
+let published = [];
 let exampleChoice = null;
 let canRetry = false;
 let submitting = false;
+let previewOnly = true;
+let agentModel = null;
 let maxUploadGib = null;
 let optionsRequested = false;
 
@@ -61,10 +64,10 @@ function message(id, text = "") {
 }
 
 function updateButtons() {
-  const busy = submitting || active.has(currentState);
+  const busy = previewOnly || submitting || active.has(currentState);
   byId("submit-analysis").disabled = busy;
   byId("run-demo").disabled = !exampleChoice || busy;
-  byId("retry-analysis").hidden = !canRetry || !retryable.has(currentState);
+  byId("retry-analysis").hidden = previewOnly || !canRetry || !retryable.has(currentState);
   byId("retry-analysis").disabled = submitting;
 }
 
@@ -245,6 +248,7 @@ function selectAnalysis(id, snapshot, caseId = null, attempt = null) {
 }
 
 function route() {
+  if (!optionsRequested) void loadOptions();
   const params = new URL(location.href).searchParams;
   const linkedRun = params.get("run");
   const requestedCase = params.get("case");
@@ -270,7 +274,6 @@ function route() {
   renderEntry();
   renderHistory();
   updateButtons();
-  if (!optionsRequested) void loadOptions();
 }
 
 function sendFiles(path, form) {
@@ -301,7 +304,7 @@ function sendFiles(path, form) {
 }
 
 async function submit(path, form = null) {
-  if (submitting) return;
+  if (previewOnly || submitting) return;
   submitting = true;
   updateButtons();
   const target = form ? "submit-message" : path.endsWith("/resume") ? "analysis-message" : "demo-message";
@@ -329,11 +332,28 @@ async function loadOptions() {
   optionsRequested = true;
   try {
     const workflow = await request("/api/workflow");
-    if (workflow.original_report) {
+    previewOnly = Boolean(workflow.preview_only);
+    agentModel = workflow.agent_model;
+    byId("preview-modules").hidden = !previewOnly;
+    document.querySelector(".entry-grid").hidden = previewOnly;
+    document.querySelector(".examples").hidden = previewOnly;
+    if (previewOnly) {
+      byId("published-title").textContent = "已发布报告 · 只读";
+      for (const input of form.querySelectorAll("input")) input.disabled = true;
+    }
+    published = workflow.original_reports ?? (workflow.original_report ? [workflow.original_report] : []);
+    if (published.length === 1) {
+      const [report] = published;
       const entry = byId("original-entry");
-      entry.href = workflow.original_report.url;
-      byId("original-entry-case").textContent = `查看 ${workflow.original_report.case}`;
+      entry.href = report.url;
+      byId("original-entry-case").textContent = `查看 ${report.case}${report.comparison ? " · 含版本对照" : ""}`;
       entry.hidden = false;
+    } else if (published.length) {
+      const list = byId("original-reports");
+      list.hidden = false;
+      byId("published-search").addEventListener("input", renderPublished);
+      renderPublished();
+      if (location.hash === "#original-reports" && !selected) list.scrollIntoView();
     }
     examples = workflow.examples;
     if (!selected) renderEntry();
@@ -344,6 +364,22 @@ async function loadOptions() {
     message("sample-count", "暂时无法读取示例样本，请刷新页面重试。");
     message("example-info", "暂时无法读取病例，请刷新页面重试。");
   }
+}
+
+function renderPublished() {
+  const query = byId("published-search").value.trim().toLowerCase();
+  const matches = published.filter((entry) => entry.case.toLowerCase().includes(query));
+  byId("published-count").textContent = matches.length
+    ? `显示 ${matches.length} / ${published.length} 例。选择病例，查看候选短肽和证据来源。`
+    : "找不到匹配的病例，请尝试其他编号。";
+  byId("published-cases").replaceChildren(...matches.map((entry) => {
+    const row = node("li");
+    const link = node("a", undefined, "case-report-link");
+    link.href = entry.url;
+    link.append(node("strong", entry.case), node("span", entry.comparison ? "含版本对照" : "查看报告", "muted"));
+    row.append(link);
+    return row;
+  }));
 }
 
 function exampleDescription(item) {
@@ -370,17 +406,27 @@ function renderEntries() {
 
 function renderEntry() {
   const [, page, group, id] = location.pathname.split("/");
-  const upload = page === "single" || page === "paired";
-  const demo = page === "examples";
+  const upload = !previewOnly && (page === "single" || page === "paired");
+  const demo = !previewOnly && page === "examples";
   byId("entry-menu").hidden = upload || demo;
   byId("analysis-history").hidden = upload || demo;
   byId("upload-panel").hidden = !upload;
   byId("example-panel").hidden = !demo;
   byId("page-title").textContent = upload ? (page === "single" ? "单端 WES 分析" : "双端 WES 分析")
     : demo ? "运行演示病例" : "肿瘤新抗原分析";
+  const workspace = published.length && !demo && !upload;
+  byId("entry-mode").textContent = workspace ? "分析工作台" : "演示工作流";
   byId("entry-intro").textContent = upload || demo ? "提交后生成这一病例的独立报告。"
-    : "选择测序类型上传样本，或选择一个演示病例。每次分析生成一份独立报告。";
+    : workspace ? "打开已发布的病例追溯候选证据，或用演示工作流体验分析过程。"
+    : "选择上传样本或运行演示病例。在报告中逐条追溯候选来源和筛选记录。";
   exampleChoice = null;
+  if (previewOnly) {
+    byId("entry-mode").textContent = "本地预览";
+    byId("entry-intro").textContent = agentModel
+      ? "查看已发布报告、任务调研和验收依据。编排的实际来源见各条记录。"
+      : "查看已发布报告、任务调研和验收依据，或用合成数据体验规则编排。";
+    return;
+  }
   if (upload) {
     const layout = form.elements.namedItem("layout");
     layout.defaultValue = page;
@@ -424,3 +470,7 @@ byId("report-attempt").addEventListener("change", (event) => {
 window.addEventListener("popstate", route);
 route();
 syncLayout();
+
+if (["/", "/reports"].includes(location.pathname) && !new URLSearchParams(location.search).has("run")) {
+  import("/workflow-map.js").then(({ setupResearchHome }) => setupResearchHome()).catch(() => {});
+}

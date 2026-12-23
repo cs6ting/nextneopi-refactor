@@ -38,6 +38,49 @@ def _template_name(name: str) -> str:
     return name[:-2] if name.endswith(("/1", "/2")) else name
 
 
+class CoverageReads:
+    """Retain a bounded subset for RNA plotting, without changing the hit map."""
+
+    def __init__(self, max_pairs=32_000_000, max_bytes=512 << 20):
+        self.max_pairs = max_pairs
+        self.remaining = max_bytes
+        self.keys = array("Q")
+        self.records = []
+
+    def _discard(self):
+        self.keys = None
+        self.records = None
+
+    def add(self, block, mapped):
+        if self.records is None:
+            return
+        if len(self.keys) + len(block) > self.max_pairs:
+            self._discard()
+            return
+        offset = len(self.keys)
+        for index, (name, first, second) in enumerate(block, offset):
+            self.keys.append(hash(name) & 0xFFFFFFFFFFFFFFFF)
+            if name in mapped:
+                self.remaining -= len(first) + len(second) + len(name) + 320
+                if self.remaining < 0:
+                    self._discard()
+                    return
+                self.records.append((index, name, (first, second)))
+
+    def finish(self):
+        if self.records is None:
+            return None
+        # Original hits are unioned by template name. Repeated names might
+        # include an earlier unmapped template. Even hash collisions take the
+        # safe path and reread all input, never a lossy subset.
+        keys = np.frombuffer(self.keys, dtype=np.uint64)
+        keys.sort()
+        self.keys = None
+        if np.any(keys[1:] == keys[:-1]):
+            self._discard()
+        return self.records
+
+
 def _paired_templates(first: Path, second: Path):
     with FastxFile(str(first)) as left, FastxFile(str(second)) as right:
         for mate1, mate2 in zip(left, right, strict=True):
@@ -701,7 +744,7 @@ class HlaPanel:
                 for result in pool.map(_align_pair_batch, ((batch, library) for batch in window)):
                     yield from result
 
-    def _yara_paired_results(self, templates, error_rate, workers, library_blocks):
+    def _yara_paired_results(self, templates, error_rate, workers, library_blocks, coverage_reads=None):
         executor = (ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
                                         initializer=_init_pair_worker, initargs=(self, error_rate))
                     if workers > 1 else nullcontext())
@@ -712,6 +755,8 @@ class HlaPanel:
                 screened = (pool.map(_screen_pair_batch, batches) if pool is not None
                             else (self._screen_yara_pairs(batch, error_rate) for batch in batches))
                 mapped, estimates = zip(*screened, strict=True)
+                if coverage_reads is not None:
+                    coverage_reads.add(block, {row[0] for batch in mapped for row in batch})
                 library = estimate_library(pair for group in estimates for pair in group)
                 library_blocks.append(library)
                 # Verification retains the latest insert distribution even when this batch cannot re-estimate it.
@@ -723,7 +768,8 @@ class HlaPanel:
                     yield from result
 
     def read_paired_hits(self, first: Path, second: Path, library: Library | None, *, error_rate: int = 3,
-                         workers: int = 1, library_blocks: list[Library | None] | None = None):
+                         workers: int = 1, library_blocks: list[Library | None] | None = None,
+                         coverage_reads=None):
         if workers < 1:
             raise ValueError("HLA alignment workers must be positive")
         if not 0 <= error_rate <= 10:
@@ -732,8 +778,10 @@ class HlaPanel:
         templates = _paired_templates(first, second)
         if library is None and self.yara_boundaries:
             library_blocks = [] if library_blocks is None else library_blocks
-            results = self._yara_paired_results(templates, error_rate, workers, library_blocks)
+            results = self._yara_paired_results(templates, error_rate, workers, library_blocks, coverage_reads)
         else:
+            if coverage_reads is not None:
+                coverage_reads._discard()
             results = self._paired_results(templates, library, error_rate, workers)
         for name, hits in results:
             for side, alleles in enumerate(hits):

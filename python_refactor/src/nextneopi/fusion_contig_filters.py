@@ -1,21 +1,41 @@
 """Read-only contig quality filters for chimeric alignment reports."""
 
 from collections import Counter, defaultdict
-from fnmatch import fnmatchcase
 from math import ceil
 from pathlib import Path
 
 from pysam import AlignmentFile, FastaFile
 
 
+def _normalized(contig):
+    name = contig.removeprefix("chr")
+    return "MT" if name == "M" else name
+
+
 def contig_patterns(values: tuple[str, ...] | str | None) -> tuple[str, ...]:
     if isinstance(values, str):
         values = tuple(values.replace(",", " ").split())
-    return tuple(value.removeprefix("chr") for value in values or ())
+    return tuple(_normalized(value) for value in values or ())
 
 
 def contig_matches(contig: str, patterns: tuple[str, ...]) -> bool:
-    return any(fnmatchcase(contig.removeprefix("chr"), pattern) for pattern in patterns)
+    name = _normalized(contig)
+    for pattern in patterns:
+        pattern = _normalized(pattern)
+        if not pattern:
+            continue
+        pos = 0
+        for segment in pattern.replace("*", " ").split():
+            at = name.find(segment, pos)
+            if at < 0 or (pos == 0 and not pattern.startswith("*") and at != 0):
+                break
+            pos = at + len(segment)
+        else:
+            # Arriba takes the first occurrence of every segment without
+            # backtracking to try a different suffix.
+            if pos == len(name) or pattern.endswith("*"):
+                return True
+    return False
 
 
 def _kmers(sequence: str) -> set[str]:

@@ -3,6 +3,7 @@
 from argparse import ArgumentParser
 from bisect import bisect_right
 from contextlib import ExitStack, closing
+from collections import deque
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from pathlib import Path
@@ -133,6 +134,7 @@ class PileupRead:
     block_index: int = 0
     deferred_baq: object | None = None
     matching_offset: int | None = None
+    substitutions: tuple[tuple[int, int], ...] | None = None
 
     def apply_baq(self, upper: str, redo: bool) -> None:
         if self.deferred_baq is not None:
@@ -202,6 +204,22 @@ class PileupRead:
         return symbol, _QUALITY_SYMBOLS[quality]
 
 
+def _substitutions(first, bases, reference):
+    """List sparse single-block differences. Keep '=' as the reference."""
+    if not 0 < len(bases) == len(reference) <= 1000:
+        return None
+    bits = int.from_bytes(bases.encode("ascii"), "little") ^ int.from_bytes(reference.encode("ascii"), "little")
+    events = []
+    while bits:
+        if len(events) >= 8:
+            return None
+        i = ((bits & -bits).bit_length() - 1) // 8
+        bits &= ~(255 << (8 * i))
+        if bases[i] != "=":
+            events.append((first + i, _BASE_INDEX.get(bases[i], 4)))
+    return tuple(events)
+
+
 class _MatchingDepth:
     """Count exact-match reads using start and end events for quality-passing runs."""
 
@@ -210,12 +228,20 @@ class _MatchingDepth:
         self.frontier = []
         self.events = {}
         self.strands = [0, 0]
+        self.corrections = {}
 
     def update(self, read: PileupRead, current: int, delta: int) -> None:
         first = max(current, read.start)
         if first >= read.end:
             return
         offset = read.matching_offset
+        if read.substitutions is not None:
+            # Preserve the mismatch-aware overlap algorithm. Apply deltas again
+            # after a mate changes quality, never before the current position.
+            offset = read.blocks[0].query_start - read.start
+            for position, base in read.substitutions:
+                if position >= first and self.quality_mask[read.qualities[position + offset]]:
+                    self.corrections.setdefault(position, []).append((base, read.reverse, delta))
         assert offset is not None
         qual = bytes(read.qualities[first + offset:read.end + offset]).translate(self.quality_mask)
         for run in _HIGH_QUALITY_RUN.finditer(qual):
@@ -395,7 +421,8 @@ def _candidate_positions(inputs, chrom, upper, targets, min_mapq, count_orphans,
     return candidates
 
 
-def _sample_pileup(source, chrom, reference, upper, targets, options, candidates=None, *, summarize=False):
+def _sample_pileup(source, chrom, reference, upper, targets, options, candidates=None, *, summarize=False,
+                   seqz=False):
     min_mapq, min_baseq, max_depth, baq, redo_baq, count_orphans, overlaps = options
     start = targets.starts[0] if targets else 0
     stop = targets.ends[-1] if targets else len(reference)
@@ -404,20 +431,40 @@ def _sample_pileup(source, chrom, reference, upper, targets, options, candidates
     complex_reads = []
     matching = _MatchingDepth(min_baseq) if summarize else None
     pending = {}
-    arriving = next(filtered, None)
+    vector = None
+    expiring = seqz and summarize
+    starts = deque() if expiring else None
+    serial = 0
     pos = 0
     last_start = -1
     next_end = stop
     target_index = 0
     lazy_baq = baq and candidates is not None
+    fast = None
+    if seqz and summarize and baq and not lazy_baq and not redo_baq:
+        from .base_alignment_quality import ERROR_PROBABILITY, GAP_EXTEND, GAP_OPEN
+        try:
+            from ._baq_array import single_block_qualities as fast
+        except ImportError:
+            pass
+        from ._seqz_batch import kernel, prepare
+        vector = kernel() if fast is not None else None
+        if vector is not None:
+            filtered = prepare(filtered, upper, vector)
+    arriving = next(filtered, None)
     while (arriving is not None or active) and pos < stop:
         if not active and arriving is not None:
-            pos = max(pos, arriving[1])
+            pos = max(pos, arriving[0][1] if vector is not None else arriving[1])
         # Buffer the first read beyond this position before emitting it.
         # Its mate may already contribute a deletion whose quality comes
         # from the next aligned base.
         while arriving is not None and last_start <= pos:
-            (bam, read_start, end), arriving = arriving, next(filtered, None)
+            if vector is not None:
+                (bam, read_start, end), adjusted = arriving
+            else:
+                bam, read_start, end = arriving
+                adjusted = None
+            arriving = next(filtered, None)
             name = bam.query_name
             # The depth cap applies when the new start is the emission
             # position. The lookahead can make the next position deeper.
@@ -427,24 +474,50 @@ def _sample_pileup(source, chrom, reference, upper, targets, options, candidates
             last_start = read_start
             sequence = (bam.query_sequence or "").upper()
             stored_qualities = bam.query_qualities
-            qualities = list(stored_qualities) if stored_qualities is not None else [255] * len(sequence)
-            if baq and not lazy_baq:
-                qualities = extended_baq(bam, upper, qualities, redo=redo_baq)
-            blocks = _cigar_blocks(read_start, sequence, bam.cigartuples or ())
+            cigar = bam.cigartuples or ()
+            if adjusted is not None:
+                qualities = adjusted
+                blocks = (CigarBlock(read_start, end, 0, cigar[0][0], "", 0, False),)
+            elif (fast is not None and len(cigar) == 1 and cigar[0][0] in MATCH_OPS
+                    and 0 < len(sequence) == cigar[0][1] <= 1000 and end <= len(upper)
+                    and stored_qualities is not None and stored_qualities[0] != 255
+                    and not bam.has_tag("BQ") and not bam.has_tag("ZQ")):
+                # One continuous match block gives band 7 and three flanking
+                # bases on each side. Keep the original forward/backward math.
+                begin = max(0, read_start - 3)
+                qualities = fast(upper[begin:end + 3], sequence, stored_qualities, ERROR_PROBABILITY,
+                                 GAP_OPEN, GAP_EXTEND, read_start - begin)
+                blocks = (CigarBlock(read_start, end, 0, cigar[0][0], "", 0, False),)
+            else:
+                qualities = list(stored_qualities) if stored_qualities is not None else [255] * len(sequence)
+                if baq and not lazy_baq:
+                    qualities = extended_baq(bam, upper, qualities, redo=redo_baq)
+                blocks = _cigar_blocks(read_start, sequence, cigar)
             if not blocks:
                 continue
             offset = None
+            substitutions = None
             if len(blocks) == 1:
                 block = blocks[0]
                 width = end - read_start
                 query = block.query_start
                 if (block.op in MATCH_OPS and not (block.insertion or block.deletion)
-                        and query + width <= len(qualities) and end <= len(upper)
-                        and sequence[query:query + width] == upper[read_start:end]):
-                    offset = query - read_start
+                        and query + width <= len(qualities) and end <= len(upper)):
+                    bases, ref_segment = sequence[query:query + width], upper[read_start:end]
+                    if bases == ref_segment:
+                        offset = query - read_start
+                    elif seqz and summarize and (targets is None or len(targets.starts) == 1):
+                        substitutions = _substitutions(read_start, bases, ref_segment)
             read = PileupRead(name, read_start, end, sequence, qualities, blocks, bam.is_reverse, bam.mapping_quality,
-                              deferred_baq=bam if lazy_baq else None, matching_offset=offset)
-            active.append(read)
+                              deferred_baq=bam if lazy_baq else None, matching_offset=offset, substitutions=substitutions)
+            if expiring:
+                # Retire by end, but preserve the original start order for
+                # gaps and the exact pre-retirement depth cap.
+                serial += 1
+                heappush(active, (end, serial, read.name))
+                starts.append((read_start, end))
+            else:
+                active.append(read)
             next_end = min(next_end, end)
             if (overlaps and not bam.mate_is_unmapped and bam.is_proper_pair
                     and bam.next_reference_id in (-1, bam.reference_id)
@@ -454,7 +527,8 @@ def _sample_pileup(source, chrom, reference, upper, targets, options, candidates
                     if lazy_baq and left.end > read.start and left.sequence and read.sequence:
                         left.apply_baq(upper, redo_baq)
                         read.apply_baq(upper, redo_baq)
-                    if matching is not None and left.matching_offset is not None and left.end > read.start:
+                    if (matching is not None and left.end > read.start
+                            and (left.matching_offset is not None or left.substitutions is not None)):
                         # Earlier columns have already been emitted. Refresh only
                         # the mate's contribution from this column onward.
                         matching.update(left, pos, -1)
@@ -465,26 +539,35 @@ def _sample_pileup(source, chrom, reference, upper, targets, options, candidates
                 elif bam.next_reference_start >= read_start or (bam.is_paired and bam.next_reference_start == -1):
                     pending[name] = read
             if matching is not None:
-                if offset is None:
+                if offset is None and substitutions is None:
                     complex_reads.append(read)
                 else:
                     matching.update(read, pos, 1)
 
         if pos >= next_end:
-            alive = []
-            next_end = stop
-            for read in active:
-                if read.end > pos:
-                    alive.append(read)
-                    next_end = min(next_end, read.end)
-                else:
-                    pending.pop(read.name, None)
-            active = alive
-            if matching is not None:
+            if expiring:
+                while active and active[0][0] <= pos:
+                    pending.pop(heappop(active)[2], None)
+                while starts and starts[0][1] <= pos:
+                    starts.popleft()
+                next_end = active[0][0] if active else stop
+            else:
+                alive = []
+                next_end = stop
+                for read in active:
+                    if read.end > pos:
+                        alive.append(read)
+                        next_end = min(next_end, read.end)
+                    else:
+                        pending.pop(read.name, None)
+                active = alive
+            if matching is not None and complex_reads:
                 complex_reads = [read for read in complex_reads if read.end > pos]
-        if active and pos < active[0].start:
-            pos = active[0].start
-            continue
+        if active:
+            earliest = starts[0][0] if expiring else active[0].start
+            if pos < earliest:
+                pos = earliest
+                continue
         if targets is not None:
             while target_index < len(targets.ends) and pos >= targets.ends[target_index]:
                 target_index += 1
@@ -501,6 +584,16 @@ def _sample_pileup(source, chrom, reference, upper, targets, options, candidates
                 if ref_index < 4:
                     counts[ref_index] = depth
                     forward[ref_index] = matching_forward
+                if matching.corrections:
+                    for base, reverse, delta in matching.corrections.pop(pos, ()):
+                        if ref_index < 4:
+                            counts[ref_index] -= delta
+                            if not reverse:
+                                forward[ref_index] -= delta
+                        if base < 4:
+                            counts[base] += delta
+                            if not reverse:
+                                forward[base] += delta
                 for read in complex_reads:
                     if read.start > pos:
                         break
@@ -545,13 +638,13 @@ def mpileup_fields(bams, fasta: Path, *, chrom: str | None = None, bed: Path | N
 
 
 def mpileup_base_counts(bams, fasta: Path, *, chrom: str | None = None, bed: Path | None = None,
-                        min_mapq: int = 20, min_baseq: int = 20):
+                        min_mapq: int = 20, min_baseq: int = 20, seqz: bool = False):
     """Yield reference positions and A/C/G/T allele observations for Sequenza."""
     options = min_mapq, min_baseq, 8000, True, False, False, True
-    yield from _mpileup_positions(bams, fasta, chrom, bed, options, None, summarize=True)
+    yield from _mpileup_positions(bams, fasta, chrom, bed, options, None, summarize=True, seqz=seqz)
 
 
-def _mpileup_positions(bams, fasta, chrom, bed, options, minimum_alt_observations, *, summarize):
+def _mpileup_positions(bams, fasta, chrom, bed, options, minimum_alt_observations, *, summarize, seqz=False):
     from pysam import AlignmentFile, FastaFile
 
     min_mapq, min_baseq, max_depth, _, _, count_orphans, _ = options
@@ -581,9 +674,26 @@ def _mpileup_positions(bams, fasta, chrom, bed, options, minimum_alt_observation
             upper = ref.upper()
             candidates = None if minimum_alt_observations is None else _candidate_positions(
                 inputs, name, upper, positions, min_mapq, count_orphans, minimum_alt_observations)
-            columns = [_sample_pileup(source, name, ref, upper, positions, options, candidates, summarize=summarize)
+            columns = [_sample_pileup(source, name, ref, upper, positions, options, candidates, summarize=summarize, seqz=seqz)
                        for source in inputs]
             states = [next(column, None) for column in columns]
+            if seqz and summarize and len(columns) == 2:
+                # Merge the ordered streams without constructing generators for
+                # each base. Keep one-sided columns to advance the GC stream.
+                a, b = states
+                left, right = columns
+                while a is not None or b is not None:
+                    if b is None or (a is not None and a[0] < b[0]):
+                        pos, values = a[0], (a[1], empty)
+                        a = next(left, None)
+                    elif a is None or b[0] < a[0]:
+                        pos, values = b[0], (empty, b[1])
+                        b = next(right, None)
+                    else:
+                        pos, values = a[0], (a[1], b[1])
+                        a, b = next(left, None), next(right, None)
+                    yield name, pos + 1, ref[pos] if pos < len(ref) else "N", values
+                continue
             while any(state is not None for state in states):
                 pos = min(state[0] for state in states if state is not None)
                 samples = []

@@ -10,6 +10,7 @@ from pathlib import Path
 from pysam import FastxFile
 
 from .hla_diploid import _frequency_table, _name_key, _UNTYPED
+from .hla_pair_order import PrimaryRanks
 from .hla_hd_dictionary import Region, load_hla_regions, split_gene_targets
 
 
@@ -354,7 +355,7 @@ def _single_end_primary_hits(hits, gene_weights, regions, read_lengths, initial)
 
 def _evidence(aligner, reads: tuple[Path, ...], region_sizes, min_length: int, trim_ratio: float = 1.0,
               *, covered_exons=None, initial_pair_votes=None, primary_direct_reads=None,
-              short_independent_reads=None, single_end_initial=None):
+              short_independent_reads=None, single_end_initial=None, primary_ranks=None):
     evidence = defaultdict(Counter)
     with ExitStack() as stack:
         files = [stack.enter_context(FastxFile(str(path))) for path in reads]
@@ -367,6 +368,8 @@ def _evidence(aligner, reads: tuple[Path, ...], region_sizes, min_length: int, t
                 hits = _recover_opposite_terminal_mates(aligner, mates, hits)
             gene_weights = [_weights(mapped, region_sizes) for mapped, _ in hits]
             read_lengths = tuple(len(read.sequence) for read in mates)
+            if primary_ranks is not None:
+                primary_ranks.observe(hits, gene_weights, read_lengths)
             if paired and single_end_initial is not None:
                 for region, placements in _single_end_primary_hits(
                     hits, gene_weights, aligner.regions, read_lengths, single_end_initial,
@@ -892,9 +895,11 @@ def write_hla_hd_regions(reads: tuple[Path, ...], dictionary: Path, output: Path
     single_end_initial = {region: Counter() for region in (initial_pair_votes or ())}
     aligner = RegionAligner(regions)
     region_sizes = {region: len(records) for region, records in regions.items()}
+    primary_ranks = PrimaryRanks(initial, regions)
     weights = _evidence(aligner, reads, region_sizes, min_length, trim_ratio, covered_exons=covered_exons,
                         initial_pair_votes=initial_pair_votes, primary_direct_reads=primary_direct_reads,
-                        short_independent_reads=short_independent_reads, single_end_initial=single_end_initial)
+                        short_independent_reads=short_independent_reads, single_end_initial=single_end_initial,
+                        primary_ranks=primary_ranks)
     retry_genes = frozenset(
         gene for gene, targets in initial.items()
         if len(reads) == 2 and any(not covered_exons[region] for region in targets)
@@ -946,4 +951,5 @@ def write_hla_hd_regions(reads: tuple[Path, ...], dictionary: Path, output: Path
                 # Independent exon evidence is available even when the mate
                 # has no HLA mapping. Retry unresolved loci with those reads.
                 evidence, coverage = _include_single_end_initial(evidence, coverage, initial[gene], single_end_initial)
+            calls = primary_ranks.orient(calls, initial[gene], regions)
             stream.write("\t".join((gene, *calls)) + "\n")
