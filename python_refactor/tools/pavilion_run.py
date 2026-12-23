@@ -13,6 +13,7 @@ from tarfile import open as tar_open
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
+from nextneopi.release_profiles import PROFILES, profile_name
 from nextneopi.source_provenance import require_source, source_digest, source_manifest
 
 
@@ -112,12 +113,18 @@ def main() -> int:
     modes = [i for i, a in enumerate(workflow) if a == "--profile" or a.startswith("--profile=")]
     if not args.check_only and (modes or (REPO / "SOURCE_VERSION.json").is_file()):
         if len(modes) != 1:
-            parser.error("Select one release profile after --: --profile accuracy or --profile accelerated")
+            parser.error("Select one profile after --: --profile single-thread or --profile multi-thread")
         index = modes[0]
         profile = (workflow[index].partition("=")[2] if "=" in workflow[index]
                    else next(iter(workflow[index + 1:]), ""))
-        if profile not in ("accuracy", "accelerated"):
-            parser.error("Unknown release profile")
+        canonical = profile_name(profile)
+        if canonical not in PROFILES:
+            parser.error("Unknown release profile. Choose single-thread or multi-thread.")
+        if profile != canonical:
+            if "=" in workflow[index]:
+                workflow[index] = "--profile=" + canonical
+            else:
+                workflow[index + 1] = canonical
         args.expected_source = args.expected_source or "current"
     if archived.is_file():
         parser.error(f"This checkout is archived for Pavilion. Use {archived.read_text().strip()}")

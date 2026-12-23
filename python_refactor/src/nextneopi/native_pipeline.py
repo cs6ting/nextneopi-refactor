@@ -181,6 +181,22 @@ def fastqc(rt: Runtime, paths: tuple[Path, ...], output: Path, work: Path, *, en
             copyfile(work / filename, (output / "zips" if extension == "zip" else output) / filename)
 
 
+def _use_bgzf_trim(reads: tuple[Path, ...]) -> bool:
+    """Match the native reader's BGZF header, independent of suffix and scheduler."""
+    from gzip import open as gzip_open
+    from .paired_read_trimming import TWO_COLOR_READS
+
+    for path in reads:
+        with path.open("rb") as stream:
+            header = stream.read(18)
+        if (len(header) != 18 or header[:4] != b"\x1f\x8b\x08\x04"
+                or header[10:16] != b"\x06\x00BC\x02\x00"):
+            return False
+    # Two-colour data need the general trim path's automatic poly-G handling.
+    with gzip_open(reads[0], "rb") as stream:
+        return not stream.read(5)[1:].startswith(tuple(prefix.encode() for prefix in TWO_COLOR_READS))
+
+
 def trim(rt: Runtime, reads: tuple[Path, ...], trimmed: tuple[Path, ...], report: Path, work: Path,
          *, output_plan=None, dna_stream=False) -> None:
     flags = rt.options.get("fastp_flags", [])
@@ -194,7 +210,10 @@ def trim(rt: Runtime, reads: tuple[Path, ...], trimmed: tuple[Path, ...], report
         if settings is None:
             raise ValueError(f"Unsupported native fastp flags for {reads[0].name}: {flags!r}")
         if len(reads) == len(trimmed) == 2:
-            if rt.options.get("trim_bgzf", False):
+            bgzf = rt.options.get("trim_bgzf", False)
+            if bgzf == "auto":
+                bgzf = not (flags or trim_flags or routing.active) and _use_bgzf_trim(reads)
+            if bgzf:
                 if flags or trim_flags or routing.active:
                     raise ValueError("BGZF trimming requires default paired settings")
                 from .trim_bgzf import write_bgzf
@@ -1037,7 +1056,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--capture-kit")
     parser.add_argument("--rna-protocol", choices=("standard", "tag3"), default="standard")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--profile", choices=release_profiles.PROFILES, help="Pinned paired WES/RNA release mode")
+    parser.add_argument("--profile", type=release_profiles.profile_name, choices=release_profiles.PROFILES,
+                        help="Top-level scheduling threads (1 or up to 4). Modules may use additional workers.")
     parser.add_argument("--workers", type=int, help="Strict upper bound on simultaneous top-level tasks (default 1)")
     parser.add_argument("--scheduler", choices=("fifo", "critical"),
                         help="Use FIFO or prioritize weighted downstream paths within a CPU budget")

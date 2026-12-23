@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import pysam
-from nextneopi import native_pipeline, paired_read_trimming as trim, paired_read_qc as qc
+from nextneopi import native_pipeline, paired_read_trimming as trim, paired_read_qc as qc, release_profiles
 
 
 class PairedBgzfTest(unittest.TestCase):
@@ -24,7 +24,7 @@ class PairedBgzfTest(unittest.TestCase):
         self.report = self.root / "report.json"
 
     def run_trim(self, **options):
-        rt = SimpleNamespace(options=options, threads=16)
+        rt = SimpleNamespace(threads=options.pop("threads", 16), options=options)
         native_pipeline.trim(rt, self.ins, self.outs, self.report, self.root)
 
     def require_tools(self):
@@ -45,6 +45,45 @@ class PairedBgzfTest(unittest.TestCase):
         for threads in (True, -1, 0, 3, 17, 8.0):
             with self.subTest(threads=threads), self.assertRaises(ValueError):
                 self.run_trim(trim_bgzf=True, trim_bgzf_threads=threads)
+
+    def test_mode_never_changes_input_routing(self):
+        for left, right, prefix, native in (
+                (True, True, b"pair", True), (False, False, b"pair", False),
+                (True, False, b"pair", False), (False, True, b"pair", False),
+                (True, True, b"NS01", False)):
+            for path, bgzf in zip(self.ins, (left, right)):
+                writer = pysam.BGZFile if bgzf else gzip.open
+                with writer(str(path), "wb") as out:
+                    out.write(b"@" + prefix + b"\nACGT\n+\nIIII\n")
+            for mode in release_profiles.PROFILES:
+                options = release_profiles.profile_settings(mode)["tasks"]["tumor_RNA.trim"]
+                with self.subTest(mode=mode, left=left, right=right, prefix=prefix), \
+                        patch.object(native_pipeline, "write_trimmed_pairs") as general, \
+                        patch("nextneopi.trim_bgzf.write_bgzf") as optimized:
+                    self.run_trim(**options)
+                    self.assertEqual((general.call_count, optimized.call_count), (int(not native), int(native)))
+
+    def compare_modes(self, writer):
+        for path in self.ins:
+            with writer(str(path), "wb") as stream:
+                for index in range(10):
+                    stream.write(trim._record(f"read{index}".encode(), b"ACGT" * 10, (b"!" if index == 0 else b"I") * 40))
+        results = []
+        for mode in release_profiles.PROFILES:
+            self.run_trim(**release_profiles.profile_settings(mode)["tasks"]["normal_DNA.trim"])
+            data = [gzip.decompress(path.read_bytes()) for path in self.outs]
+            self.assertTrue(all(data))
+            results.append((data, json.loads(self.report.read_text())))
+            for path in (*self.outs, self.report):
+                path.unlink()
+        self.assertEqual(*results)
+
+    def test_gzip_output_matches_between_profiles(self):
+        self.compare_modes(gzip.open)
+
+    def test_bgzf_output_matches_between_profiles(self):
+        self.require_tools()
+        self.compare_modes(pysam.BGZFile)
 
     def test_exact_output_and_sampling(self):
         self.require_tools()

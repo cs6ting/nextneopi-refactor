@@ -103,5 +103,13 @@ class PavilionSourceTest(TestCase):
             self.invoke(*self.workflow, "--profile=accuracy")
         self.run_command.assert_not_called()
         pin.write_text(json.dumps(identity))
-        self.assertEqual(self.invoke(*self.workflow, "--profile", "accelerated"), 0)
-        self.assertIn(digest, self.run_command.call_args.args[0][-1])
+        for name in ("single-thread", "multi-thread"):
+            self.assertEqual(self.invoke(*self.workflow, "--profile", name), 0)
+            command = self.run_command.call_args.args[0][-1]
+            self.assertIn(digest, command)
+            self.assertTrue(command.endswith("--profile " + name))
+        for old, current in ((["--profile", "accuracy"], "--profile single-thread"),
+                             (["--profile=accelerated"], "--profile=multi-thread")):
+            with self.assertWarns(FutureWarning):
+                self.assertEqual(self.invoke(*self.workflow, *old), 0)
+            self.assertTrue(self.run_command.call_args.args[0][-1].endswith(current))

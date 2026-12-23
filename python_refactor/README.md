@@ -1,25 +1,34 @@
 # nextNEOpi Python 0.2.0
 
-同一份源码提供两个运行模式。先选择模式，核对计划，再提交任务。Python 发布入口为 [tools/pavilion_run.py](tools/pavilion_run.py)，实际参数定义在 [release_profiles.py](src/nextneopi/release_profiles.py)。
+**单线程版本和多线程版本共用同一套分析代码，执行同样的 67 项任务。** 给定相同的输入、参考库和配置，两个版本采用相同的算法、过滤条件和准确性验收标准。切换版本只调整 CPU 并发和资源预留。
 
-| 设置 | `accuracy` 准确性核验 | `accelerated` 加速执行 |
+| 对比项 | 单线程版本 | 多线程版本 |
 |---|---|---|
-| 适用范围 | 单例逐项对照 | 同一输入和任务图的并发执行 |
-| 同时运行的顶层任务上限 | 1 | 4 |
-| 双端修剪 | 通用 CPU 路径，8 线程 | BGZF 专用 CPU 路径，8 线程 |
-| HLA RNA 比对 | 6 个工作进程 | 7 个工作进程 |
-| Strelka 分片 | 12 个进程 | 20 个进程 |
-| MiXCR 正常 DNA、肿瘤 DNA、肿瘤 RNA | 分别 90、90、86 个进程 | 分别 90、90、86 个进程 |
-| Arriba 与 MiXCR | 串行执行 | 同组互斥，避免争用解释器 |
+| 启动参数 | `--profile single-thread` | `--profile multi-thread` |
+| 主流程同时运行的任务 | 一次 1 项 | 最多 4 项，受可用 CPU 和任务依赖限制 |
+| HLA RNA 比对进程 | 6 | 7 |
+| Strelka 分片进程 | 12 | 20 |
+| Strelka 调度预留 | 16 个逻辑 CPU | 20 个逻辑 CPU |
+| 双端读段修剪 | 按输入格式选择，8 线程 | 同左 |
+| MiXCR 读段处理进程 | 正常 DNA 90、肿瘤 DNA 90、肿瘤 RNA 86 | 同左 |
+| 适用场景 | 按顺序排查每一步 | 服务器资源充足时并行执行 |
 
-两种模式共用 MiXCR 的 DNA 修正、RNA 组装和导出逻辑，保留同一套 HLA 结果排序、Manta 图扫描、Sequenza 分块与 VEP 导表实现。两种模式都保留模块内部并行。加速模式的 4 个任务上限不代表 4 个 CPU 核。资源不足时调度器可能让大型任务单独运行。
+**“单线程”指主流程的调度线程。** 例如三路数据都已准备好时，单线程版本依次修剪三路数据，多线程版本可以同时修剪三路。每一路修剪都能用 8 个线程。需要上游结果的任务仍会等待，Arriba 和 MiXCR 也会错开执行。
+
+## 两个版本的结果核对到哪一步
+
+- 服务器用同一份配置和输入清单分别生成两份计划。67 项任务的依赖关系、算法参数和 234 个计划输出路径逐项对应。两个版本各用独立的输出目录。
+- Linux 上 86 项发布测试全部通过。普通 gzip 和 BGZF 两组双端合成小样分别在两个版本运行，解压后的修剪结果和质控报告逐项相同。
+- **完整病例的结果一致性和耗时还需同输入实测。** 本次只生成了两份整例计划。
+
+[启动脚本](tools/pavilion_run.py) · [两版参数](src/nextneopi/release_profiles.py) · [调度差异测试](tests/test_release_profiles.py) · [修剪结果对照测试](tests/test_trim_bgzf.py)
 
 ## 环境与适用范围
 
-- Python 3.11，Linux 计算节点，项目依赖见 [pyproject.toml](pyproject.toml) 和 [uv.lock](uv.lock)。运行端需要兼容的 Rust、C++17 编译器和数值库。加速修剪需要 libdeflate 开发文件。Sequenza 在处理器支持 AVX-512F 且编译成功时启用矢量内核。
-- 发布模式对应一个配对 WES 病例，`sureSelectV6`，标准 RNA，每路一对 FASTQ。配置基础值为 `threads=16`、`memory=64`、`scatter=40`。按 96 个逻辑 CPU 的环境核对计划。较小机器需要先评估进程和内存预算。
+- Python 3.11，Linux 计算节点，项目依赖见 [pyproject.toml](pyproject.toml) 和 [uv.lock](uv.lock)。运行端需要兼容的 Rust、C++17 编译器和数值库。BGZF 修剪需要 libdeflate 开发文件。Sequenza 在处理器支持 AVX-512F 且编译成功时启用矢量内核。
+- 两个版本都适用于一个配对 WES 病例，`sureSelectV6`，标准 RNA，每路一对 FASTQ。配置基础值为 `threads=16`、`memory=64`、`scatter=40`。按 96 个逻辑 CPU 的环境核对计划。较小机器需要先评估进程和内存预算。
 - 配置文件需在运行端提供参考库位置、模型、工具前缀和各模块所需资源。病例清单字段为 `sampleName,reads1,reads2,sampleType,HLAfile,sex`。发布包不提供真实数据、环境配置、授权文件、模型权重或本地工作台验收档案。
-- 加速修剪适用于默认参数的双端 BGZF，每条记录 4 行，读长 1–512，不需自动 poly-G 修剪。普通 gzip 请用 `accuracy`。不支持的格式会报错。
+- 两端都符合标准 BGZF 文件头且无需自动 poly-G 修剪时，两版都采用 BGZF 实现，要求每条记录 4 行，读长 1–512。普通 gzip、两端格式不同或需要自动 poly-G 修剪时，两版都采用通用实现。
 - 历史配置中的全局 `mixcr_read_workers=16` 会被逐路设置取代。两版均使用 Python MiXCR、自研 DNA 校验和相同预设，关闭实验性 CUDA 分支。旧参数冲突、预置比对结果、缺失任务、来源指纹不符会阻止发布运行。
 
 ## 核验与运行
@@ -36,7 +45,7 @@ uv sync --locked --extra performance
 
 ```bash
 set -eu
-mode=accuracy
+mode=single-thread  # 多线程版本改为 multi-thread
 launcher=(.venv/bin/python -B tools/pavilion_run.py --expected-source current
           --host "$SSH_HOST" --remote-python "$REMOTE_PYTHON" --remote-rustc "$REMOTE_RUSTC")
 workflow=(--profile "$mode" --config "$CONFIG" --manifest "$MANIFEST"
@@ -45,14 +54,12 @@ workflow=(--profile "$mode" --config "$CONFIG" --manifest "$MANIFEST"
 "${launcher[@]}" -- "${workflow[@]}" --plan-only > "$mode.plan.json"
 ```
 
-切换到加速模式时，将 `mode` 改为 `accelerated`，重新执行上面的 Bash 命令。核对生成的计划包含 67 项、`release.profile` 与目标模式一致、输出目录正确。确认后在同一 Bash 会话执行以下命令才会开始计算。
+切换版本后重新生成计划。核对生成的计划包含 67 项、`release.profile` 与目标模式一致、输出目录正确。确认后在同一 Bash 会话执行以下命令才会开始计算。
 
 ```bash
 "${launcher[@]}" -- "${workflow[@]}"
 ```
 
-执行记录位于输出目录的 `results/pipeline_info/native-execution.json`。核对源码、配置、清单及模式时请查看 `identity`。不同模式的检查点不可混用。
+执行记录位于输出目录的 `results/pipeline_info/native-execution.json`。核对源码、配置、清单及模式时请查看 `identity`。两个版本的检查点不可混用。
 
-## 验证范围
-
-本次合并检查覆盖源码与安装包一致性、两个模式的远程计划、调度互斥和合成测试。各项优化来自此前单模块对照。合并发布版本尚未重新运行整例，不能将不同批次的单模块耗时相加作为整例实测，也不能据单一病例推断其他样本的准确率。
+旧脚本里的 `accuracy` 和 `accelerated` 分别映射到 `single-thread` 和 `multi-thread`，启动时会显示改名提示。新脚本请直接使用表中的名称。

@@ -19,25 +19,40 @@ class ReleaseTests(TestCase):
         self.batch = InputBatch("fastq", "wes", "standard", "sureSelectV6",
                                 (CaseInputs("demo", lanes, None, "female"),))
         self.runtime = Runtime(Path("resources"), {}, {}, {"mixcr_read_workers": 16}, 16, 64, 40)
-        self.args = Namespace(profile="accelerated", workers=None, scheduler=None, idle_backfill=False,
+        self.args = Namespace(profile="multi-thread", workers=None, scheduler=None, idle_backfill=False,
                               cpu_budget=None, until="report")
 
     def test_shared_decisions_and_separate_queues(self):
         modes = [profiles.configure(self.runtime, self.batch, Namespace(**{**vars(self.args), "profile": name}))
                  for name in profiles.PROFILES]
         (serial_rt, serial), (fast_rt, fast) = modes
-        self.assertEqual(serial_rt.options, fast_rt.options)
+        self.assertEqual(serial_rt, fast_rt)
         self.assertTrue(serial_rt.options["mixcr_seeded_dna_validation"])
         self.assertEqual(serial_rt.options["mixcr_engine"], "python")
         self.assertFalse(serial_rt.options["mixcr_cuda"])
         self.assertEqual((serial["workers"], fast["workers"]), (1, 4))
         for role in profiles.ROLES:
             self.assertEqual(serial["tasks"][role+".mixcr"], fast["tasks"][role+".mixcr"])
-            self.assertFalse(serial["tasks"][role+".trim"]["trim_bgzf"])
-            self.assertTrue(fast["tasks"][role+".trim"]["trim_bgzf"])
+            self.assertEqual(serial["tasks"][role+".trim"]["trim_bgzf"], "auto")
         self.assertEqual(fast["tasks"]["strelka"]["variant_shard_workers"], 20)
         self.assertEqual(fast_rt.options["variant_shard_workers"], 12)
         self.assertEqual(self.runtime.options, {"mixcr_read_workers": 16})
+
+    def test_only_resource_counts_differ(self):
+        single = profiles.profile_settings("single-thread")
+        multi = profiles.profile_settings("multi-thread")
+        for settings, name, workers, hla, strelka in (
+                (single, "single-thread", 1, 6, 12), (multi, "multi-thread", 4, 7, 20)):
+            self.assertEqual(settings.pop("profile"), name)
+            self.assertEqual(settings.pop("workers"), workers)
+            self.assertEqual(settings["tasks"]["hla_rna"].pop("hla_alignment_workers"), hla)
+            self.assertEqual(settings["tasks"]["strelka"].pop("variant_shard_workers"), strelka)
+        self.assertEqual(single, multi)
+
+    def test_legacy_names_resolve_to_current_profiles(self):
+        for old, current in (("accuracy", "single-thread"), ("accelerated", "multi-thread")):
+            with self.assertWarns(FutureWarning):
+                self.assertEqual(profiles.profile_settings(old), profiles.profile_settings(current))
 
     def test_large_read_loops_never_overlap_even_with_free_cores(self):
         rt, release = profiles.configure(self.runtime, self.batch, self.args)
@@ -71,7 +86,7 @@ class ReleaseTests(TestCase):
 
     def test_no_partial_or_unknown_release(self):
         with self.assertRaises(ValueError):
-            profiles.verify_graph({}, profiles.profile_settings("accuracy"))
+            profiles.verify_graph({}, profiles.profile_settings("single-thread"))
         with self.assertRaises(ValueError):
             profiles.profile_settings("old")
         for k, value in (("workers", 1), ("until", "dna"), ("scheduler", "fifo"), ("idle_backfill", True)):

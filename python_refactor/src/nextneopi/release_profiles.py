@@ -1,12 +1,12 @@
-"""The two release modes share scientific settings and a case-independent task graph."""
+"""One workflow with single-thread or multi-thread top-level scheduling."""
 from dataclasses import replace
 from hashlib import sha256
 import json
 import os
+import warnings
 
-from .native_runtime import Runtime
-
-PROFILES = ("accuracy", "accelerated")
+PROFILES = ("single-thread", "multi-thread")
+_OLD_NAMES = {"accuracy": "single-thread", "accelerated": "multi-thread"}
 # Digest of the normalized 67-task dependency graph. Excludes case names, files and paths.
 GRAPH_SHA256 = "f4e0ef79324b43859c9e8a0f2b3a4490dfe8c8da9bf4a7e52c13686a036920c7"
 ROLES = ("normal_DNA", "tumor_DNA", "tumor_RNA")
@@ -29,18 +29,28 @@ ENV_DEFAULTS = {"NEXTNEOPI_DNA_TRIM_STREAM": "off", "NEXTNEOPI_UBAM_ENGINE": "na
                 "NEXTNEOPI_REALIGN_SCORES": "native"}
 
 
+def profile_name(value):
+    """Keep old command lines readable, but never persist a legacy mode name."""
+    if value in _OLD_NAMES:
+        name = _OLD_NAMES[value]
+        warnings.warn(f"--profile {value} is deprecated. Using --profile {name}.", FutureWarning, stacklevel=2)
+        return name
+    return value
+
+
 def profile_settings(profile):
+    profile = profile_name(profile)
     if profile not in PROFILES:
         raise ValueError(f"Unknown release profile: {profile}")
-    fast = profile == "accelerated"
-    # Use the verified per-role MiXCR settings even during a serial accuracy run.
+    parallel = profile == "multi-thread"
+    # Both modes select the same implementation for the same inputs.
     steps = {f"{role}.mixcr": {"mixcr_read_workers": 86 if role == "tumor_RNA" else 90}
              for role in ROLES}
-    steps.update({f"{role}.trim": {"threads": 8, "trim_bgzf": fast, "trim_bgzf_threads": 8}
+    steps.update({f"{role}.trim": {"threads": 8, "trim_bgzf": "auto", "trim_bgzf_threads": 8}
                   for role in ROLES})
-    steps.update(hla_extract={"threads": 4}, hla_rna={"threads": 8, "hla_alignment_workers": 7 if fast else 6},
-                 strelka={"variant_shard_workers": 20 if fast else 12})
-    return {"profile": profile, "workers": 4 if fast else 1, "scheduler": "critical",
+    steps.update(hla_extract={"threads": 4}, hla_rna={"threads": 8, "hla_alignment_workers": 7 if parallel else 6},
+                 strelka={"variant_shard_workers": 20 if parallel else 12})
+    return {"profile": profile, "workers": 4 if parallel else 1, "scheduler": "critical",
             "graph_sha256": GRAPH_SHA256, "common": dict(COMMON), "tasks": steps}
 
 
@@ -85,6 +95,8 @@ def for_task(rt, overrides):
 
 
 def verify_graph(tasks, settings):
+    from .native_runtime import Runtime
+
     graph = {name.split("/")[-1]: [p.split("/")[-1] for p in task.parents]
              for name, task in tasks.items()}
     digest = sha256(json.dumps(graph, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
