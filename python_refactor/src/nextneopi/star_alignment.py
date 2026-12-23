@@ -39,6 +39,8 @@ try:
     from ._star_seed_array import substitution_seeds as _array_substitution_seeds
     from ._star_seed_array import terminal_ranges as _array_terminal_ranges
     from ._star_seed_array import forward_reference_hits as _array_forward_reference_hits
+    from ._star_seed_window import project_anchors as _project_anchors
+    from ._star_seed_window import restrict_to_windows as _restrict_to_windows
     from ._star_splice_array import walk_exact_splices as _array_walk_exact_splices
     from ._star_splice_array import walk_splice_prefixes as _array_walk_splice_prefixes
 except ImportError:
@@ -50,6 +52,7 @@ except ImportError:
     _array_substitution_seeds = None
     _array_terminal_ranges = None
     _array_forward_reference_hits = None
+    _project_anchors = _restrict_to_windows = None
     _array_walk_exact_splices = None
     _array_walk_splice_prefixes = None
 
@@ -311,6 +314,7 @@ def _compare_seed(index, suffixes, query, size, rank, strand, known):
 class _SeedWindowBins(defaultdict):
     """Only live window IDs are exposed to downstream transcript searches."""
     overflow_bins = frozenset()
+    anchor_seeds = None
 
 
 _INDEX_KEYS = frozenset("""
@@ -605,10 +609,13 @@ class StarSuffixIndex:
             encoded = np.frombuffer(combined.translate(_ENCODE_UNKNOWN), dtype=np.uint8)
             events = _array_seed_events(*self._index_arrays, encoded, self.strand_bit, self.suffixes.size, sparse)
             for start, size, first, last, backwards in events:
-                pieces.setdefault((start, size), StarSeed(start, size, first, last, bool(backwards)))
+                key = start, -size
+                if key in pieces:
+                    continue
+                pieces[key] = StarSeed(start, size, first, last, bool(backwards))
                 if len(pieces) > _SEEDS_PER_READ:
                     raise ValueError("STAR seedPerReadNmax exceeded by distinct seed pieces")
-            return tuple(pieces[key] for key in sorted(pieces, key=lambda x: (x[0], -x[1])))
+            return tuple(pieces[key] for key in sorted(pieces))
         for match_number, match in enumerate(_SEED_RUN.finditer(combined)):
             if match_number == 10:
                 break
@@ -668,10 +675,17 @@ class StarSuffixIndex:
         next_id = 0
         bits = getattr(self, "window_bits", _WINDOW_BITS)
         overflow = _WINDOWS_PER_READ - 1
-        for seed in self.seed_pieces(reads):
+        seeds = self.seed_pieces(reads)
+        if getattr(self, "_index_arrays", None) is not None:
+            # Retention visits these anchors again, in the original seed order.
+            # Keep the complete projection even if window allocation stops early.
+            occupied.anchor_seeds = seeds
+            occupied.anchor_hits = _anchor_window_hits(self, seeds)
+        for i, seed in enumerate(seeds):
             if seed.last - seed.first > _WINDOW_ANCHOR_LIMIT:
                 continue
-            for contig, strand, blocks in _seed_window_hits(self, seed):
+            hits = occupied.anchor_hits[i] if occupied.anchor_seeds is not None else _seed_window_hits(self, seed)
+            for contig, strand, blocks in hits:
                 key = contig, strand
                 bins = occupied[key]
                 for start, _ in blocks:
@@ -2920,13 +2934,27 @@ def _ordered_bridge_allows(index, sequence, pair, maximum, windows, pieces):
     return right_edits + reverse.mismatches + left_edits <= maximum
 
 
-def _seed_window_hits(index, seed):
+def _anchor_window_hits(index, seeds):
+    """Retain every anchor occurrence before allocating windows or truncating their scans."""
+    intervals = np.asarray([(s.first, s.last, s.length) for s in seeds], dtype=np.int64).reshape(-1, 3)
+    hits = [[] for _ in seeds]
+    rows = _project_anchors(index._index_arrays[1], len(index.genome), index.strand_bit, intervals,
+                            _WINDOW_ANCHOR_LIMIT, *index._placement_arrays, index.overhang, index.junction_length)
+    for i, contig, first, last, second, stop, reverse in rows:
+        blocks = ((first, last), (second, stop)) if second >= 0 else ((first, last),)
+        hits[i].append((contig, bool(reverse) != seeds[i].backwards, blocks))
+    return hits
+
+
+def _seed_window_hits(index, seed, bounds=None):
     """Project a seed's original suffix interval without sorting or deduplication."""
     arrays = getattr(index, "_index_arrays", None)
     if arrays is not None and seed.last - seed.first >= 4:
         projected = _array_project_exact_hits(
             arrays[1], len(index.genome), index.strand_bit, seed.first, seed.last, seed.length,
             *index._placement_arrays, index.overhang, index.junction_length, 1)
+        if bounds is not None:
+            projected = _restrict_to_windows(projected, bounds, seed.backwards, index.window_bits)
         for contig, first, last, second, stop, reverse in projected.tolist():
             blocks = ((first, last), (second, stop)) if second >= 0 else ((first, last),)
             yield contig, bool(reverse) != seed.backwards, blocks
@@ -3016,10 +3044,23 @@ def _build_rescue_seed_windows(index, sequence):
     total = sum(map(len, sequence)) + 1
     split = len(sequence[0]) + 1
     bits = getattr(index, "window_bits", _WINDOW_BITS)
-    for seed in seeds:
+    cached = windows.anchor_hits if getattr(windows, "anchor_seeds", None) is seeds else None
+    bounds = None
+    for i, seed in enumerate(seeds):
         anchor = seed.last - seed.first <= _WINDOW_ANCHOR_LIMIT
         side = int(seed.start >= split)
-        for contig, reverse, blocks in _seed_window_hits(index, seed):
+        if anchor and cached is not None:
+            hits = cached[i]
+        else:
+            if not anchor and cached is not None and not overflow_bins and bounds is None:
+                # Only apply the coarse filter to non-anchors. Spill slots can
+                # still receive a hit after removal from the live window map.
+                bounds = np.zeros((len(index.lengths) * 2, 2), dtype=np.int64)
+                for (chrom, strand), bins in windows.items():
+                    if bins:
+                        bounds[2 * chrom + strand] = min(bins), max(bins) + 1
+            hits = _seed_window_hits(index, seed, bounds)
+        for contig, reverse, blocks in hits:
             key = contig, reverse
             window_bins = windows.get(key)
             if not window_bins and not overflow_bins:
