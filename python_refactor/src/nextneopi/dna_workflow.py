@@ -28,6 +28,7 @@ DEFAULT_ALIGNMENT_ENGINE = "python"
 ALIGNMENT_ENGINES = ("bwa", "python", "python-cuda")
 BWA_SEED_ENGINES = ("auto", "python", "rust")
 DEFAULT_COORDINATE_ORDER_ENGINE = "python"
+MARK_SOURCES = ("dna_native.py", "native_duplicates.py", "markdup.cpp", "packed_spill.py")
 BWA_SOURCES = ("bwa_native.py", "bwa_batch_parallel.py", "bwa_seeds.py", "bwa_chaining.py", "bwa_extension.py",
                "bwa_regions.py", "bwa_primary.py", "bwa_pairing.py", "bwa_records.py", "bwa_gpu.py",
                "bwa_gpu_kernels.py", "bwa_striped_simd.py", "alignment_order_parallel.py", "bwa_rust.py",
@@ -325,7 +326,7 @@ def launch_sample(args: argparse.Namespace) -> dict:
     inputs = (*reference.files(), first, *((second,) if second else ()))
     identity = {"options": asdict(tools), "inputs": {str(path): file_stamp(path) for path in inputs},
                 "tools": executable_stamps(tools),
-                "implementation": source_hashes(("dna_workflow.py", "dna_steps.py", "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py",
+                "implementation": source_hashes(("dna_workflow.py", "dna_steps.py", "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py", *MARK_SOURCES,
                                                  "alignment_merge.py", "alignment_order.py", "bqsr.py", "bqsr_estimate.py",
                                                  "bqsr_gather.py", "coordinate_order.py", "task_graph.py", *BWA_SOURCES))}
     result = execute_artifacts(tasks, work / "execution.json", identity=identity)
@@ -423,7 +424,7 @@ def launch(args, batch: "InputBatch") -> dict:
                            for lane in case.lanes if lane.role != "tumor_RNA"]} for case in batch.cases],
                 "reference": {"fasta": str(reference.fasta), "known_sites": [str(path) for path in reference.known_sites]},
                 "inputs": {str(path): file_stamp(path) for path in sorted(paths)},
-                "source": source_hashes(("dna_workflow.py", "dna_steps.py", "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py",
+                "source": source_hashes(("dna_workflow.py", "dna_steps.py", "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py", *MARK_SOURCES,
                                          "alignment_merge.py", "alignment_order.py", "bqsr.py", "bqsr_estimate.py",
                                          "bqsr_gather.py", "coordinate_order.py", "fastq_quality.py", "task_graph.py",
                                          "upstream_inputs.py", *BWA_SOURCES))}

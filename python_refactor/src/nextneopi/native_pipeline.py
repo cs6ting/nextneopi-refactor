@@ -307,7 +307,7 @@ def sample_dna(rt: Runtime, stem: str, reads: tuple[Path, ...], regions: Path, w
                                refresh_inputs=True, identity={
         "inputs": {str(p): file_stamp(p) for p in (*reads, *files.files())},
         "recipe": dna.source_hashes(("native_pipeline.py", "native_runtime.py", "dna_workflow.py", "dna_steps.py",
-                                     "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py", "alignment_order.py", "alignment_merge.py",
+                                     "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py", *dna.MARK_SOURCES, "alignment_order.py", "alignment_merge.py",
                                      "bqsr.py", "bqsr_estimate.py", "coordinate_order.py",
                                      "bqsr_gather.py", "task_graph.py", *dna.BWA_SOURCES)),
         "threads": rt.threads, "memory": rt.memory, "prefix": rt.prefixes.get("dna", []),

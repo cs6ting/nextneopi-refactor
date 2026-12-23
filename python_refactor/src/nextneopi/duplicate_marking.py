@@ -99,8 +99,15 @@ def collect_duplicates(store: sqlite3.Connection, source: pysam.AlignmentFile) -
     """)
 
 
-def queryname_duplicate_mask(source: pysam.AlignmentFile, scratch: Path) -> bytearray:
+def queryname_duplicate_mask(source: pysam.AlignmentFile, scratch: Path, *, packed_threads=0) -> bytearray:
     """Match Sambamba's candidate order for a query-name grouped BAM."""
+    if packed_threads:
+        from .native_duplicates import packed_mask
+
+        result = packed_mask(source, packed_threads, _SAMBAMBA_BLOCK_BYTES)
+        if result is not None:
+            print("Native queryname duplicate scan", flush=True)
+            return result
     by_group = {row["ID"]: row.get("LB", "") for row in source.header.to_dict().get("RG", ())}
     libraries = {name: index + 1 for index, name in enumerate(dict.fromkeys(by_group.values()))}
     group_libraries = {group: libraries[library] for group, library in by_group.items()}

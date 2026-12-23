@@ -9,7 +9,7 @@ import subprocess
 
 from .application import ExecutionError, encode_json, read_json, time_now, write_atomic
 from .config import sha256_file
-from .dna_workflow import BWA_SOURCES
+from .dna_workflow import BWA_SOURCES, MARK_SOURCES
 from .upstream_inputs import InputBatch
 from .upstream_ports import patch_process, port_additional_steps, port_dna_workflow, port_prediction_workflow, PVAC_PROCESS, PYTHON
 
@@ -27,7 +27,7 @@ WORKFLOW_V3_MODULES = (*WORKFLOW_V2_MODULES, "task_graph.py", "rna_workflow.py",
 WORKFLOW_V4_MODULES = (*WORKFLOW_V3_MODULES, "prediction_workflow.py")
 WORKFLOW_V5_MODULES = (*WORKFLOW_V4_MODULES, "dna_workflow.py")
 WORKFLOW_MODULES = (*WORKFLOW_V5_MODULES, "genome_intervals.py", "bqsr.py", "bqsr_estimate.py", "bqsr_gather.py",
-                    "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py",
+                    "unaligned_bam.py", "alignment_tags.py", "duplicate_marking.py", "sambamba_order.py", *MARK_SOURCES,
                     "alignment_merge.py", "alignment_order.py", "alignment_coverage.py", "alignment_flagstat.py",
                     "coordinate_order.py", *BWA_SOURCES)
 WORKFLOW_PROFILE = "workflow-v6"

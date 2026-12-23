@@ -13,7 +13,7 @@ import sysconfig
 from tempfile import TemporaryDirectory
 
 
-SYMBOLS = {"ubam": ("paired_ubam",), "realign_gather": ("gather",),
+SYMBOLS = {"markdup": ("queryname_mask",), "ubam": ("paired_ubam",), "realign_gather": ("gather",),
            "realign_scores": ("scores", "best", "accumulate")}
 
 

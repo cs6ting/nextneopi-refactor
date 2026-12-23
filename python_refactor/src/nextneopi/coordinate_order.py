@@ -97,8 +97,8 @@ if njit is not None:
     _reorder = njit(cache=True, nogil=True)(_reorder)
 
 
-def _boundaries(lengths):
-    spacing = max(1, sum(lengths) // 96)
+def _boundaries(lengths, partitions=96):
+    spacing = max(1, sum(lengths) // partitions)
     total = 0
     next_cut = spacing
     for tid, length in enumerate(lengths):
@@ -284,6 +284,15 @@ def _open_spill(path, mode):
     return path.open(mode)
 
 
+def _sort_data(data, size, path, output, strand_tiebreak):
+    if len(data) != size:
+        raise OSError(f"Incorrect size of BAM partition {path}: expected {size} bytes, got {len(data)}")
+    offsets, keys = _scan(data, strand_tiebreak)
+    if offsets[-1] != size:
+        raise ValueError(f"Truncated BAM partition {path}")
+    output.write(_reorder(data, offsets, np.argsort(keys, kind="stable")).tobytes())
+
+
 def _sort_part(path, size, output, lo, hi, strand_tiebreak):
     # BAMbinSortByCoordinate.cpp checks the total even if a whole record
     # disappeared and the remaining records still parse successfully.
@@ -294,11 +303,7 @@ def _sort_part(path, size, output, lo, hi, strand_tiebreak):
     with _open_spill(path, "rb") as origin:
         if size <= _MAX_PART_BYTES:
             data = np.frombuffer(origin.read(), dtype=np.uint8)
-            require_size(len(data))
-            offsets, keys = _scan(data, strand_tiebreak)
-            if offsets[-1] != size:
-                raise ValueError(f"Truncated BAM partition {path}")
-            output.write(_reorder(data, offsets, np.argsort(keys, kind="stable")).tobytes())
+            _sort_data(data, size, path, output, strand_tiebreak)
         elif hi - lo == 1:
             written = 0
             while chunk := origin.read(_RAW_CHUNK):
@@ -327,7 +332,7 @@ def _sort_part(path, size, output, lo, hi, strand_tiebreak):
 def sort_coordinate_bam(sources: tuple[Path, ...], output: Path, work: Path, threads: int,
                         *, compression: int = 1, compressed_spill: bool = False,
                         duplicate_mask: bytearray | None = None, strand_tiebreak: bool = True,
-                        star_sort_ram: int | None = None, star_sample=None) -> None:
+                        star_sort_ram: int | None = None, star_sample=None, packed_bytes: int = 0) -> None:
     """Sort the concatenated records, optionally using strand before input order at ties."""
     offsets = []
     if not sources:
@@ -348,25 +353,41 @@ def sort_coordinate_bam(sources: tuple[Path, ...], output: Path, work: Path, thr
     fields.pop("SS", None)
     shards = (_parallel_bam_chunks(source, offset, threads) if threads > 1 else _bam_chunks(source, offset)
               for source, offset in zip(sources, offsets, strict=True))
+    packed = None
+    if packed_bytes and duplicate_mask is not None and compressed_spill and threads > 1:
+        from .packed_spill import PackedSpill, codec
+        packed = codec()
     star_expression = star_sort_ram is not None
     if star_expression:
         if strand_tiebreak or duplicate_mask is not None:
             raise ValueError("STAR expression sorting requires unmodified records and input-order ties")
         bounds, shards = _star_partitions(shards, threads, sample=star_sample)
     else:
-        bounds = [0, *_boundaries(tuple(length for _, length in dictionary)), 1 << 64]
+        # More bins keep most DNA partitions below the in-memory sort threshold.
+        # Tiny inputs retain the existing bin count to avoid empty-fragment overhead.
+        n = max(96, min(1536, sources[0].stat().st_size // (6 << 20))) if packed else 96
+        bounds = [0, *_boundaries(tuple(length for _, length in dictionary), n), 1 << 64]
     cuts = np.array(bounds[1:-1], dtype=np.uint64)
-    with TemporaryDirectory(prefix="coordinate-order-", dir=work) as temp:
+    with TemporaryDirectory(prefix="coordinate-order-", dir=work) as temp, ExitStack() as resources:
         scratch = Path(temp)
-        suffix = ".gz" if compressed_spill else ".raw"
+        suffix = ".gz" if compressed_spill and not packed else ".raw"
         parts = [scratch / f"bin-{i}{suffix}" for i in range(len(bounds) - 1)]
         sizes = np.zeros(len(parts), dtype=np.int64)
         counts = np.zeros_like(sizes) if star_expression else None
         with ExitStack() as stack:
-            streams = [stack.enter_context(_open_spill(part, "wb")) for part in parts]
+            if packed:
+                store = PackedSpill(resources, scratch, packed, len(parts), min(threads, 4), packed_bytes)
+                streams = store.buckets
+            else:
+                streams = [stack.enter_context(_open_spill(part, "wb")) for part in parts]
             for chunks in shards:
                 sizes += _partition(chunks, cuts, streams, duplicate_flags, strand_tiebreak=strand_tiebreak,
                                     counts=counts)
+            if packed:
+                store.finish()
+        if packed:
+            print(f"Packed DNA partitions: {len(parts)}, {sum(sizes)} bytes, "
+                  f"{packed_bytes-store.capacity} bytes cached, {store.file.tell()} bytes spilled", flush=True)
         if star_expression:
             # Include the uint64 input ordinal and three uint64 sort keys as
             # in STAR.cpp:394-403, even though our stable sort omits the ordinal.
@@ -396,7 +417,15 @@ def sort_coordinate_bam(sources: tuple[Path, ...], output: Path, work: Path, thr
                     reserved += needed
             try:
                 with pysam.BGZFile(str(fragment), f"wb{compression}") as stream:
-                    _sort_part(path, sizes[i], stream, bounds[i], bounds[i + 1], strand_tiebreak)
+                    if packed and sizes[i] <= _MAX_PART_BYTES:
+                        data = np.frombuffer(b"".join(store.unpack(i)), dtype=np.uint8)
+                        _sort_data(data, sizes[i], path, stream, strand_tiebreak)
+                    else:
+                        if packed:
+                            # Preserve the recursive spill path for very deep partitions.
+                            with path.open("wb") as handle:
+                                handle.writelines(store.unpack(i))
+                        _sort_part(path, sizes[i], stream, bounds[i], bounds[i + 1], strand_tiebreak)
             finally:
                 if star_expression:
                     with available:

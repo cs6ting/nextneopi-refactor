@@ -196,19 +196,24 @@ def mark_duplicates(args: argparse.Namespace) -> None:
         sorted_bam = work / "sorted.bam"
         use_python = getattr(args, "coordinate_order_engine", DEFAULT_COORDINATE_ORDER_ENGINE) == "python"
         duplicates = None
+        # Avoid the compilation and extra buffers on small or memory-limited jobs.
+        packed = use_python and args.memory >= 32 and args.threads > 1 and input_bam.stat().st_size >= 64 << 20
         if use_python:
             with pysam.AlignmentFile(input_bam, "rb", check_sq=False, threads=args.threads) as source:
                 if source.header.to_dict().get("HD", {}).get("SO") == "queryname":
                     with TemporaryDirectory(prefix=".duplicates-", dir=work) as directory:
-                        duplicates = queryname_duplicate_mask(source, Path(directory))
+                        duplicates = queryname_duplicate_mask(
+                            source, Path(directory), packed_threads=args.threads if packed else 0,
+                        )
         if duplicates is None:
             mark_bam_duplicates(input_bam, marked, work, args.threads, compression_level=1)
         if use_python:
             from .coordinate_order import sort_coordinate_bam
 
             source_bam = input_bam if duplicates is not None else marked
+            packed_bytes = min(args.memory // 5, 12) << 30 if packed else 0
             sort_coordinate_bam((source_bam,), sorted_bam, work, args.threads, compressed_spill=True,
-                                duplicate_mask=duplicates)
+                                duplicate_mask=duplicates, packed_bytes=packed_bytes)
             del duplicates
         else:
             # The tag stage reads this intermediate once, so light compression is sufficient.
