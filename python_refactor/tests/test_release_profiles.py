@@ -92,3 +92,29 @@ class ReleaseTests(TestCase):
         for k, value in (("workers", 1), ("until", "dna"), ("scheduler", "fifo"), ("idle_backfill", True)):
             with self.subTest(k=k), self.assertRaises(ValueError):
                 profiles.configure(self.runtime, self.batch, Namespace(**{**vars(self.args), k: value}))
+
+    def test_cuda_is_opt_in_and_limited_to_germline_in_both_profiles(self):
+        for name in profiles.PROFILES:
+            args = Namespace(**{**vars(self.args), "profile": name})
+            default, expected = profiles.configure(self.runtime, self.batch, args)
+            cpu = replace(self.runtime, options={"nvscore_device": "cpu"})
+            self.assertEqual(profiles.configure(cpu, self.batch, args), (default, expected))
+            gpu = replace(self.runtime, options={"nvscore_device": "cuda-fp32"})
+            actual, release = profiles.configure(gpu, self.batch, args)
+            self.assertEqual(default, actual)
+            options = release["tasks"].pop("germline")
+            self.assertEqual(release, expected)
+            self.assertEqual(options, {"nvscore_device": "cuda-fp32", "nvscore_reuse_model": True})
+            task = profiles.for_task(actual, options)
+            self.assertEqual(task.options["nvscore_threads"], 16)
+            self.assertEqual(task.options["nvscore_device"], "cuda-fp32")
+            self.assertTrue(task.options["nvscore_reuse_model"])
+            self.assertNotIn("nvscore_device", actual.options)
+
+    def test_reject_unverified_gpu_modes_and_scoring_overrides(self):
+        for overrides in ({"nvscore_device": "cuda"}, {"nvscore_device": None},
+                          {"nvscore_device": "cuda-fp32", "nvscore_threads": 4},
+                          {"nvscore_device": "cuda-fp32", "nvscore_batch_size": 256},
+                          {"nvscore_device": "cuda-fp32", "nvscore_reuse_model": False}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "Conflicting"):
+                profiles.configure(replace(self.runtime, options=overrides), self.batch, self.args)

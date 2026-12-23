@@ -521,6 +521,62 @@ def germline_raw_shards(rt: Runtime, normal: Path, regions: Path, work: Path) ->
     return outputs
 
 
+def _score_groups(paths, workers):
+    """Balance model lifetimes independently of input order and without consulting any results."""
+    if type(workers) is not int or workers < 1:
+        raise ValueError("nvscore_shard_workers must be a positive integer")
+    groups = [[] for _ in range(workers)]
+    loads = [0] * workers
+    for path in sorted(paths, key=lambda p: -p.stat().st_size):
+        index = min(range(workers), key=loads.__getitem__)
+        groups[index].append(path)
+        loads[index] += path.stat().st_size
+    return [group for group in groups if group]
+
+
+def _resident_nvscore(rt: Runtime, normal: Path, raw_shards: list[Path]) -> list[tuple[Path, bool]]:
+    """One CLI call per worker, followed by publication in original interval order."""
+    from pysam import VariantFile
+
+    def python_scores(paths):
+        first, *rest = paths
+        extras = [arg for other in rest for arg in ("--shard", other, other.parent / "cnn.vcf.gz")]
+        runtime_group = "nvscore" if "nvscore" in rt.prefixes else "dna"
+        rt.python(runtime_group, "nvscore", normal, rt.path("fasta"), first, first.parent / "cnn.vcf.gz",
+                  rt.path("nvscore_weights"), "--batch-size", rt.options.get("nvscore_batch_size", 128),
+                  "--threads", rt.options.get("nvscore_threads", 16),
+                  "--device", rt.options.get("nvscore_device", "cpu"), *extras, cwd=first.parent)
+
+    workers = rt.options.get("nvscore_shard_workers", 2)
+    ready = []
+    reports = []
+    for raw in raw_shards:
+        with VariantFile(str(raw)) as stream:
+            if next(stream, None) is None:
+                reports.append((raw, False))
+                continue
+        ready.append(raw)
+        reports.append((raw.parent / "cnn.vcf.gz", True))
+    groups = _score_groups(ready, workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(python_scores, groups))
+    return reports
+
+
+def _finish_germline(rt: Runtime, reports: list[tuple[Path, bool]], output: Path, work: Path) -> None:
+    from pysam import tabix_index
+
+    calls = [path for path, scored in reports if scored]
+    if not calls:
+        copyfile(reports[-1][0], output)
+        tabix_index(str(output), preset="vcf", force=True)
+        return
+    merged = work / "scored.vcf.gz"
+    merge_shards(calls, merged, gatk_format=True)
+    filter_tranches(merged, (rt.path("hc_snps"), rt.path("hapmap"), rt.path("mills")), output,
+                    key="CNN_2D", snp=(99.95,), indel=(99.4,))
+
+
 def germline(rt: Runtime, normal: Path, regions: Path, output: Path, work: Path) -> None:
     from pysam import VariantFile, tabix_index
 
@@ -567,19 +623,13 @@ def germline(rt: Runtime, normal: Path, regions: Path, output: Path, work: Path)
         raw_shards = None
     if raw_shards is None:
         reports = run_shards(rt, regions, lambda shard: score(call(shard)))
+    elif score_engine == "python" and rt.options.get("nvscore_reuse_model", False):
+        reports = _resident_nvscore(rt, normal, raw_shards)
     else:
         option, default = ("nvscore_shard_workers", 2) if score_engine == "python" else ("variant_shard_workers", 1)
         with ThreadPoolExecutor(max_workers=rt.options.get(option, default)) as pool:
             reports = list(pool.map(score, raw_shards))
-    calls = [path for path, scored in reports if scored]
-    if not calls:
-        copyfile(reports[-1][0], output)
-        tabix_index(str(output), preset="vcf", force=True)
-        return
-    merged = work / "scored.vcf.gz"
-    merge_shards(calls, merged, gatk_format=True)
-    filter_tranches(merged, (rt.path("hc_snps"), rt.path("hapmap"), rt.path("mills")), output,
-                    key="CNN_2D", snp=(99.95,), indel=(99.4,))
+    _finish_germline(rt, reports, output, work)
 
 
 def vep_release(rt: Runtime):

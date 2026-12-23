@@ -1,0 +1,4 @@
+# Optional, only in the NVScore inference environment. No global installation.
+nvidia-cuda-runtime-cu12==12.2.140
+nvidia-cublas-cu12==12.2.5.6
+nvidia-cudnn-cu12==8.9.4.25

@@ -73,7 +73,13 @@ def configure(rt, batch, args):
             raise ValueError(f"Conflicting experiment in {var}")
     if staged := STAGED.intersection(rt.paths):
         raise ValueError(f"Release cannot use staged results or preset substitutions: {sorted(staged)}")
-    invalid = set(rt.options).difference(COMMON, LOCAL_OPTIONS, {"mixcr_read_workers"})
+    invalid = set(rt.options).difference(COMMON, LOCAL_OPTIONS, {"mixcr_read_workers", "nvscore_device"})
+    device = rt.options.get("nvscore_device", "cpu")
+    if device not in ("cpu", "cuda-fp32"):
+        invalid.add("nvscore_device")
+    elif device == "cuda-fp32":
+        # Only Germline ran with these settings. Keep the default CPU path intact.
+        settings["tasks"]["germline"] = {"nvscore_device": device, "nvscore_reuse_model": True}
     for key, expected in COMMON.items():
         value = rt.options.get(key, expected)
         if value != expected or type(value) is not type(expected):

@@ -18,7 +18,7 @@
 ## 两个版本的结果核对到哪一步
 
 - 服务器用同一份配置和输入清单分别生成两份计划。67 项任务的依赖关系、算法参数和 234 个计划输出路径逐项对应。两个版本各用独立的输出目录。
-- Linux 上 95 项发布测试全部通过。普通 gzip 和 BGZF 两组双端合成小样分别在两个版本运行，解压后的修剪结果和质控报告逐项相同。
+- Linux 上 105 项发布测试全部通过。普通 gzip 和 BGZF 两组双端合成小样分别在两个版本运行，解压后的修剪结果和质控报告逐项相同。
 - **完整病例的结果一致性和耗时还需同输入实测。** 本次运行了独立模块，整例只生成计划。
 
 [启动脚本](tools/pavilion_run.py) · [两版参数](src/nextneopi/release_profiles.py) · [调度差异测试](tests/test_release_profiles.py) · [修剪结果对照测试](tests/test_trim_bgzf.py)
@@ -33,6 +33,18 @@
 同一病例的正常 DNA 和肿瘤 DNA 分别与更新前的发布版比对。重复标记、BAM 和 BAI 均一致，含标签和索引的单模块分别提速 2.14 倍和 2.09 倍。两边都使用 4 线程、64 GiB 配置和同一内存文件系统，主进程峰值内存由约 5 GiB 增至约 10 GiB，临时文件空间另计。未据此推算整例耗时。
 
 [标记逻辑](src/nextneopi/native_duplicates.py) · [排序缓存](src/nextneopi/packed_spill.py) · [回归测试](tests/test_packed_duplicates.py)
+
+## Germline 可选 GPU 评分
+
+默认保持 CPU。两种调度模式都可以在原配置的 `options` 中设置 `nvscore_device: cuda-fp32`，只影响 Germline。无需切换运行模式。设备不可用时可移除该键或设为 `cpu`。
+
+1. 保留现有 CPU PyTorch 评分环境，另在评分环境安装 [NVIDIA 依赖](requirements-nvscore-cuda.txt)。实测使用 RTX 4090、CUDA 12.2 和 cuDNN 8.9.4。使用容器时，在 `prefixes.nvscore` 的 `exec` 命令中加入 `--nv`，让容器内 Python 能找到三个发行包和元数据，并将其库目录加入动态库搜索路径。
+2. 先生成计划，确认 `release.tasks.germline` 同时包含 `nvscore_device=cuda-fp32` 和 `nvscore_reuse_model=true`。两个工作进程各加载一次模型，每个进程使用 16 个 CPU 线程，批大小为 128。四层卷积及池化交给 GPU，CPU 保留其余计算并复算靠近舍入边界的记录。
+3. 检查评分工作进程的 `tools.log` 有 `NVScore FP32 convolution enabled`。库或设备初始化不可用时会警告并转用 CPU，不能将回退运行计作 GPU 结果。开始计算后出现 GPU 异常会中止。
+
+一个病例的全量 Germline 从已校准的 BAM 到过滤后 VCF，两组使用同一份预先就绪的输入和相同 CPU 资源。对照用时 **37 分 17 秒**，GPU 加模型复用用时 **30 分 31 秒**，整模块提速 **1.22 倍**。40 份原始分片、40 份评分分片、合并和过滤结果及对应索引共 164 个文件逐字节一致。两次运行中，相同的上游 CPU 阶段耗时相差约 111 秒。单独从相同的原始分片开始计时，评分至过滤从 13 分 05 秒降至 7 分 45 秒，包含模型复用收益。该结论限于本次样本和环境，新的样本或硬件仍需逐文件核对。
+
+[评分入口](src/nextneopi/nvscore.py) · [GPU 实现](src/nextneopi/nvscore_gpu.py) · [回归测试](tests/test_nvscore_resident.py)
 
 ## 环境与适用范围
 
