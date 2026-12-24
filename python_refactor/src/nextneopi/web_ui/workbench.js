@@ -497,6 +497,42 @@ function findTask(list) {
   };
   return form;
 }
+function chooseRun(archive,query) {
+  const prior=query.get("edition")==="prior" && archive.previous;
+  const selected=prior||archive;
+  const labels=selected.history?.runs ? ["整例耗时","整例甘特图"] : ["历史耗时","复测甘特图"];
+  for(const [i,mode] of ["history","timeline"].entries()){
+    names[mode]=labels[i];
+    $("history-menu").querySelector('[data-page="'+mode+'"]').lastChild.textContent=labels[i];
+  }
+  for(const a of $("history-menu").querySelectorAll("a")){
+    const url=new URL(a.href);
+    if(prior)url.searchParams.set("edition","prior");
+    else url.searchParams.delete("edition");
+    a.href=url.href;
+  }
+  return selected;
+}
+function runPicker(archive,report){
+  if(!archive.previous)return;
+  const bar=div("edition-picker");
+  bar.setAttribute("role","group");
+  bar.setAttribute("aria-label","选择整例");
+  for(const [item,label,id] of [[archive,"本轮","latest"],[archive.previous,"上轮","prior"]]){
+    const b=btn(label+" · "+item.history.date,"",()=>{
+      if(report===item)return;
+      const next=new URL(pathNow(),location.href);
+      const mode=next.searchParams.get("mode");
+      if(["history","timeline"].includes(mode))for(const key of ["filter","search"])next.searchParams.delete(key);
+      for(const key of ["scope","revision"])next.searchParams.delete(key);
+      next.searchParams.set("edition",id);
+      navigate(next.href);
+    });
+    b.setAttribute("aria-pressed",String(report===item));bar.append(b);
+  }
+  const caption=report.history.runs?Object.keys(report.rows).length+" 项执行完成 · 单例全量":"历史整例及后续复测";
+  historyMain.firstElementChild.prepend(div("between edition-bar",bar,tiny(caption)));
+}
 function overview(data,main) {
   const list=Object.values(data.rows).sort((a,b)=>a.number-b.number), units=data.tests || [];
   const valid=list.filter(t=>t.verified);
@@ -537,7 +573,7 @@ function overview(data,main) {
   const box=div("collection overview",intro,accuracy);
   const h=data.history;
   if(h){
-    const top=div("between report-heading",el("h2","",icon("clock"),"历史整例耗时",tiny("时 · 分 · 秒")),link("查看对照 →",results+"&mode=history","text"));
+    const top=div("between report-heading",el("h2","",icon("clock"),h.runs?"两轮整例耗时":"历史整例耗时",tiny("时 · 分 · 秒")),link("查看对照 →",results+"&mode=history","text"));
     const panel=el("section","report-panel",top,WorkbenchResults.clocks(h));
     const output=list.find(t=>t.task==="sample_report");
     const decision=output?link("",results+"&task="+output.task,"decision"):null;
@@ -549,22 +585,23 @@ function overview(data,main) {
       const n=mix.reduce((sum,[,v])=>sum+v.full35,0);
       const files=mix.reduce((sum,[,v])=>sum+v.matched_files,0);
       const row=link("",results+"&q=mixcr","summary-row");
-      row.append(strong("MiXCR"),el("span","",mix.length+" 路复测，"+n.toLocaleString("en-US")+" 个克隆的 35 列一致，"+files+" 份文件逐字节相同。"),icon("chevron"));
+      row.append(strong("MiXCR"),el("span","",mix.length+(h.runs?" 路，":" 路复测，")+n.toLocaleString("en-US")+" 个克隆的 35 列一致，"+files+" 份文件逐字节相同。"),icon("chevron"));
       items.append(row);
     }
     if(hla.length){
       const row=link("",results+"&q=hla","summary-row");
       const note=hla.find(t=>t.task==="hla")?.comparison.evidence||"";
-      row.append(strong("HLA"),el("span","",hla.filter(t=>t.verified).length+" / "+hla.length+" 项通过。汇总"+note+"分型明细保留微差说明。"),icon("chevron"));items.append(row);
+      row.append(strong("HLA"),el("span","",hla.filter(t=>t.verified).length+" / "+hla.length+" 项通过。汇总中 "+note+"分型明细保留微差说明。"),icon("chevron"));items.append(row);
     }
     const ratios=units.map(r=>r.speedup);
     if(units.length){
       const row=link("",results+"&mode=time","summary-row");
-      row.append(strong("优化复测"),el("span","",units.length+" 组重构版优化前后对照，提速 "+Math.min(...ratios).toFixed(2)+"～"+Math.max(...ratios).toFixed(2)+" 倍。"),icon("chevron"));items.append(row);
+      row.append(strong("独立复测"),el("span","",units.length+" 组单模块对照，提速 "+Math.min(...ratios).toFixed(2)+"～"+Math.max(...ratios).toFixed(2)+" 倍。"),icon("chevron"));items.append(row);
     }
     const highlights=el("section","report-panel highlights",el("h2","","重点结果"),items);
     box.replaceChildren(intro,...(decision?[decision]:[]),accuracy,div("summary-pair",panel,highlights));
-    const info=div("archive-foot",icon("book"),p("本例按任务汇总历史整例与后续复测。RNA 嵌合比对的历史记录来自结果重放，IGS 使用老师保留的输入独立复算。"));
+    const info=div("archive-foot",icon("book"),p(h.runs?"局部差异见准确性明细。IGS 使用老师留存输入独立复算。整例时间按实际起止计算，单模块提速不能相加。":"本例按任务汇总历史整例与后续复测。RNA 嵌合比对的历史记录来自结果重放，IGS 使用老师保留的输入独立复算。"));
+    if(h.runs)panel.append(link("查看整例甘特图 →",results+"&mode=timeline","text"));
     box.append(info);
     main.replaceChildren(box);
     return;
@@ -688,7 +725,8 @@ async function route(restore=false){
     if(which==="history"){
       if(!snapshot)await ensureDesk();
       if(token!==sequence)return;
-      const report=snapshot?.library||data;
+      const archive=snapshot?.library||data;
+      const report=chooseRun(archive,query);
       $("history-menu").querySelector('[data-page="history"]').hidden=!report.history;
       if(page==="results"||query.has("task")){
         const mode=query.get("mode");
@@ -699,6 +737,7 @@ async function route(restore=false){
         heading("home");
         overview(report,historyMain);
       }
+      if(token===sequence)runPicker(archive,report);
     }else{
       const key=query.get("session");
       clearJob();
@@ -732,6 +771,7 @@ async function route(restore=false){
 function navigate(target,restore=false){
   remember();
   const dest=new URL(target,location.href);
+  if(area==="history"&&isHistory(dest.searchParams))WorkbenchUI.keepEdition(dest);
   const next=base+dest.search;
   history.replaceState({scroll:window.scrollY},"",location.href);
   if(pathNow()!==next)history.pushState(null,"",WorkbenchUI.pageAddress(next));

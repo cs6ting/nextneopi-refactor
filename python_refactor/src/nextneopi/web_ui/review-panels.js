@@ -17,9 +17,15 @@ function btn(content, cls, fn) {
   button.addEventListener("click", fn);
   return button;
 }
+function keepEdition(url){
+  const params=new URLSearchParams(location.protocol==="file:"?location.hash.slice(1):location.search);
+  if(params.get("edition")==="prior"&&!url.searchParams.has("edition"))url.searchParams.set("edition","prior");
+  return url;
+}
 function link(text, href, cls) {
   const a = el("a", cls, text);
-  a.href = href;
+  a.href = typeof href==="string" && /^\/workbench\?view=(history|results)\b/.test(href)
+    ? keepEdition(new URL(href,location.href)).href : href;
   return a;
 }
 function disclosure(title, ...children) {
@@ -244,5 +250,5 @@ function pageAddress(target){
   if(location.protocol!=="file:")return target;
   return "#"+new URL(target,location.href).search;
 }
-return {pageAddress, el, div, p, strong, tiny, btn, link, disclosure, icon, resolveIcons, inspector, methodCard, search, matches, resultBadge};
+return {pageAddress, keepEdition, el, div, p, strong, tiny, btn, link, disclosure, icon, resolveIcons, inspector, methodCard, search, matches, resultBadge};
 })();

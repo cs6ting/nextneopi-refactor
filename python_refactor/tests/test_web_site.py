@@ -17,6 +17,37 @@ def report():
 
 
 class ViewerTests(unittest.TestCase):
+    def test_separate_run_versions_and_safe_clocks(self):
+        from copy import deepcopy
+        data = report()
+        current, library = data["current"], data["library"]
+        current["rows"]["example"]["comparison"]["execution"] = "SUCCEEDED"
+        current["rows"]["example"]["verified"] = True
+        prior = library["previous"] = deepcopy(current)
+        prior["history"] = {"date": "2025-01-01", "wall": {"full": 90}}
+        current["history"] = library["history"] = {
+            "wall": {"prior": 90, "full": 80}, "date": "2025-01-02", "priorDate": "2025-01-01",
+            "runs": {"example": dict(start_before=5, before=85, start=3, after=76, wait=2)},
+            "versions": {"example": "test"}, "version": "test", "record": "new", "priorRecord": "old",
+            "reportTask": "example",
+        }
+        site.validate(data)
+        self.assertIn("test", site.export_checks(current).decode("utf-8-sig"))
+        for field, value in [("start", 5), ("before", 89), ("wait", 10), ("after", float("nan")),
+                             ("before", -1), ("after", 0)]:
+            bad = deepcopy(data)
+            bad["current"]["history"]["runs"]["example"][field] = value
+            with self.assertRaises(ValueError):
+                site.validate(bad)
+        prior["rows"]["example"]["outputs"] += 1
+        with self.assertRaises(ValueError):
+            site.validate(data)
+        prior["rows"]["example"]["outputs"] -= 1
+        prior["history"]["wall"]["full"] = 95
+        with self.assertRaises(ValueError):
+            site.validate(data)
+
+
     def test_retired_views(self):
         for page in ["/reports", "/orchestration?view=acceptance", "/orchestration?view=blind", "/main"]:
             old = urlsplit(page)

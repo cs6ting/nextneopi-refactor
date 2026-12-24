@@ -143,11 +143,15 @@ def main():
         ap.error("Specify the verified result export")
     bundle = json.loads(args.data.read_bytes())
     rows = workbench.library()["rows"]
+    # A completed rerun can supersede the desk's evidence without rewriting its review sessions.
+    catalogue = bundle["library"]
+    archived = catalogue.get("previous")
+    comparisons = archived["rows"] if archived else bundle["current"]["rows"]
     if (workbench.library()["source"] != bundle["review_source"] or
             {key: r["task"] for key, r in rows.items()} !=
             {key: r["task"] for key, r in bundle["library"]["rows"].items()} or
-            any(r["comparison"].get(k) != v for key, r in rows.items()
-                for k, v in bundle["library"]["rows"][key]["comparison"].items())):
+            any(r["comparison"].get(k) != v for r in rows.values()
+                for k, v in comparisons[r["task"]]["comparison"].items())):
         raise ValueError("Review catalogue and history differ")
     if args.check:
         from nextneopi.workbench_sessions import graph

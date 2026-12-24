@@ -66,7 +66,7 @@ function checks(page,rows,data,params,download) {
     if(gap)url.searchParams.set("gap",gap);
     if(active!=="all")url.searchParams.set("accuracy",active);
     if(sort==="date")url.searchParams.set("sort","date");
-    history.replaceState(history.state,"",WorkbenchUI.pageAddress(url));
+    history.replaceState(history.state,"",WorkbenchUI.pageAddress(WorkbenchUI.keepEdition(url)));
     const subset=Object.hasOwn(details,active);
     for(const b of counts.children)b.setAttribute("aria-pressed",String(!chosen && (subset?"pass":active)===b.dataset.key));
     for(const b of subsets.children)b.setAttribute("aria-pressed",String(active===b.dataset.key));
@@ -89,7 +89,7 @@ function checks(page,rows,data,params,download) {
       const a=t.comparison, detail=el("details","result-entry");
       const description=div("",p(a.evidence),tiny(a.scope+" · "+a.date));
       if(a.accuracy_note)description.append(tiny("通过依据　"+a.accuracy_note));
-      const tests=data.tests.filter(o=>o.task===t.task);
+      const tests=data.history?.runs?[]:data.tests.filter(o=>o.task===t.task);
       if(a.accuracy_gap)description.append(tiny("待补材料　"+a.accuracy_gap.needed));
       detail.append(el("summary","now-row",div("",strong(number(t)+"　"+t.label),tiny(t.task)),
         resultBadge(a),description,div("now-more",tiny("展开"),icon("down"))));
@@ -98,7 +98,7 @@ function checks(page,rows,data,params,download) {
       more.append(tiny([recordVersion&&"记录版本 "+recordVersion,a.ref].filter(Boolean).join("　·　")));
       if(a.accuracy_gap)more.append(p(a.accuracy_gap.verified),p(a.accuracy_gap.needed,"muted"));
       for(const test of tests)more.append(tiny(test.label+"　"+test.proof));
-      more.append(div("links",go("查看任务依赖","tasks",t.task),tests.length?go("查看模块复测","time",t.task):null));
+      more.append(div("links",go("查看任务依赖","tasks",t.task),data.history?.runs?link("查看两轮耗时",href("history")+"&search="+encodeURIComponent(t.task),"text"):null,tests.length?go("查看模块复测","time",t.task):null));
       detail.append(more);detail.open=!!chosen;
       const expand=detail.querySelector(".now-more small");
       const toggle=()=>{expand.textContent=detail.open?"收起":"展开";};
@@ -107,7 +107,7 @@ function checks(page,rows,data,params,download) {
   }
   update();
   download.onclick=()=>csv([["编号","任务","名称","准确性验收","核对结果","说明","差异备注","核对日期","来源","记录版本","参考记录"],...visible.map(t=>[t.number,t.task,t.label,
-    t.comparison.accuracy_verdict,t.comparison.evidence,t.comparison.detail,t.comparison.accuracy_note,t.comparison.date,t.comparison.scope,data.history?.versions[t.task],t.comparison.ref])],"验收结果");
+    t.comparison.accuracy_verdict,t.comparison.evidence,t.comparison.detail,t.comparison.accuracy_note,t.comparison.date,t.comparison.scope,data.history?.versions[t.task],t.comparison.ref])],"验收结果-"+(data.history?.date||data.date));
 }
 function graph(page,rows,data,params,download,navigate){
   const selected=rows.find(r=>r.task===params.get("task"))||data.rows.pvacseq||rows[0];
@@ -127,13 +127,108 @@ function graph(page,rows,data,params,download,navigate){
         resultBadge(selected.comparison),go("查看核对详情","",selected.task)),
       icon("chevron"),column("直接下游",selected.children)),
     div("now-detail",strong("交付与验收"),p(selected.comparison.evidence),tiny("单线程和多线程计划已逐项核对。当前任务有 "+selected.outputs+" 个计划输出路径。")));
-  download.onclick=()=>csv([["编号","任务","名称","上游","下游","计划输出路径数","计划版本"],...rows.map(t=>[t.number,t.task,t.label,t.parents.join(", "),t.children.join(", "),t.outputs,data.version])],"流程任务图");
+  download.onclick=()=>csv([["编号","任务","名称","上游","下游","计划输出路径数","计划版本"],...rows.map(t=>[t.number,t.task,t.label,t.parents.join(", "),t.children.join(", "),t.outputs,data.history?.runs?data.evidence_version:data.version])],"流程任务图");
 }
 function clock(seconds){
   const n=Math.round(seconds);
   return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(i=>String(i).padStart(2,"0")).join(":");
 }
+function runClocks(h){
+  const {prior,full}=h.wall;
+  const diff=prior-full;
+  const pair=div("wall-pair",
+    div("",tiny("上轮 · "+h.priorDate.slice(5)),strong(clock(prior))),
+    icon("arrow"),div("",tiny("本轮 · "+h.date.slice(5)),strong(clock(full))));
+  const changes=div("run-progress",strong((prior/full).toFixed(2)+"×"),
+    el("span","",diff>=0?"节省 ":"增加 ",clock(Math.abs(diff))," · ",(100*Math.abs(diff)/prior).toFixed(2),"%"));
+  const summary=div("wall-card",pair,changes);
+  const report=h.runs[h.reportTask];
+  if(report){
+    const end=report.start+report.after;
+    summary.append(p("本轮 "+clock(end)+" 完成样本汇总，之后用时 "+clock(full-end)+"。","muted"));
+  }
+  return summary;
+}
+function runChart(rows,h){
+  const span=Math.max(h.wall.prior,h.wall.full);
+  const axis=div("now-axis");
+  for(let i=0;i<=4;++i)axis.append(tiny(clock(span*i/4)));
+  const body=div("now-scroll run-chart",div("now-gantt now-labels",strong("任务 / 本轮起止"),axis,strong("执行耗时")));
+  for(const r of rows){
+    const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");
+    svg.setAttribute("viewBox","0 0 "+span+" 32");
+    svg.setAttribute("preserveAspectRatio","none");
+    svg.setAttribute("aria-hidden","true");
+    for(const [x,y,w,color] of [[r.start_before,3,r.before,"#a1b2c2"],[r.start,17,r.after,"#087769"]]){
+      const rect=document.createElementNS(ns,"rect");
+      for(const [key,value] of Object.entries({x,y,width:Math.max(w,span/540),height:11,fill:color}))rect.setAttribute(key,value);
+      svg.append(rect);
+    }
+    const a=link("",href("",r.task),"now-gantt");
+    a.append(div("",strong(r.label),r.note&&tiny(r.note),tiny(clock(r.start)+" – "+clock(r.start+r.after))),svg,
+      div("run-length",tiny(clock(r.before)),strong(clock(r.after))));
+    a.title=r.label+"　上轮 "+clock(r.start_before)+" – "+clock(r.start_before+r.before)+"　本轮 "+clock(r.start)+" – "+clock(r.start+r.after);
+    body.append(a);
+  }
+  return body;
+}
+function runTable(rows,h){
+  const columns=["任务","上轮 "+h.priorDate.slice(5),"本轮 "+h.date.slice(5),"用时变化","上轮 / 本轮","本轮等待"];
+  const body=el("tbody");
+  const fmt=s=>s<.001?"<0.001 秒":s<1?s.toFixed(3)+" 秒":clock(s);
+  for(const r of rows){
+    const delta=r.after-r.before;
+    const ratio=r.note||Math.min(r.before,r.after)<1?"—":(r.before/r.after).toFixed(2)+"×";
+    const change=el("span",delta>0?"longer":"shorter",delta===0?"持平":(delta>0?"+":"−")+fmt(Math.abs(delta)));
+    const cells=[div("",go(r.label,"",r.task),r.note&&tiny(r.note)),fmt(r.before),fmt(r.after),change,ratio,fmt(r.wait)];
+    body.append(el("tr","",...cells.map((v,i)=>{const td=el("td","",v);td.dataset.label=columns[i];return td;})));
+  }
+  return div("history-list",el("table","history-table run-table",
+    el("thead","",el("tr","",...columns.map(t=>el("th","",t)))),body));
+}
+function fullRuns(page,data,params,download,mode){
+  const chart=mode==="timeline",h=data.history;
+  const rows=Object.values(data.rows).map(r=>({...h.runs[r.task],label:r.label,task:r.task,number:r.number}));
+  const long=r=>Math.max(r.before,r.after)>1200;
+  const filters={long:["超过 20 分钟",long],more:["长任务用时增加",r=>long(r)&&r.after>r.before],
+    less:["长任务用时缩短",r=>long(r)&&r.after<r.before],all:["全部",()=>true]};
+  let active=Object.hasOwn(filters,params.get("filter"))?params.get("filter"):"long";
+  let q=params.get("search")||"";
+  const nav=div("history-filters"),count=tiny(""),out=div("run-data");
+  const find=search("任务名称或标识",v=>{q=v;update();});
+  find.querySelector("input").value=q;
+  for(const [id,[label,keep]] of Object.entries(filters)){
+    const button=btn(label+" · "+rows.filter(keep).length,"secondary",()=>{active=id;q=find.querySelector("input").value="";update();});
+    button.dataset.id=id;nav.append(button);
+  }
+  const jump=go(chart?"查看耗时表 →":"查看甘特图 →",chart?"history":"timeline");
+  if(!chart)page.append(div("history-notes",runClocks(h),div("",strong("本轮执行记录"),...h.notes.map(s=>p(s,"muted")))));
+  const hint=chart?"灰色为上轮，绿色为本轮。两轮均从整例开始计时，按本轮启动顺序排列。短任务放大到最小可见宽度。":
+    "执行耗时不含等待。等待从依赖就绪时起算。任一轮超过 20 分钟即列入长任务。并行耗时不能相加。";
+  page.append(div("between run-help",p(hint,"muted"),jump),nav,div("now-tools",find,count),out);
+  function update(){
+    const url=new URL(href(mode),location.href);
+    if(active!=="long")url.searchParams.set("filter",active);
+    if(q)url.searchParams.set("search",q);
+    history.replaceState(history.state,"",WorkbenchUI.pageAddress(WorkbenchUI.keepEdition(url)));
+    url.searchParams.set("mode",chart?"history":"timeline");jump.href=url.href;
+    for(const b of nav.children)b.setAttribute("aria-pressed",String(!q&&b.dataset.id===active));
+    const visible=rows.filter(r=>q?[r.label,r.task].some(s=>normalized(s).includes(normalized(q))):filters[active][1](r));
+    const sort=chart?(a,b)=>a.start-b.start:active==="more"?(a,b)=>(b.after-b.before)-(a.after-a.before):
+      active==="less"?(a,b)=>(b.before-b.after)-(a.before-a.after):(a,b)=>b.after-a.after;
+    visible.sort(sort);
+    count.textContent=(q?"全表搜索 · ":"")+visible.length+" / "+rows.length+" 项";
+    out.replaceChildren(!visible.length?message("没有匹配任务","请更换筛选条件。"):chart?runChart(visible,h):runTable(visible,h));
+    download.disabled=!visible.length;
+    download.onclick=()=>csv([["任务标识","名称","上轮日期","上轮起点秒","上轮耗时秒","本轮日期","本轮起点秒","本轮耗时秒","本轮等待秒","上轮耗时除以本轮","可比性备注"],...visible.map(
+      r=>[r.task,r.label,h.priorDate,r.start_before,r.before,h.date,r.start,r.after,r.wait,r.note||Math.min(r.before,r.after)<1?"":r.before/r.after,r.note])],"两轮整例-"+h.date);
+  }
+  update();
+  page.append(tiny("整例记录　"+h.priorDate+" · "+h.priorRecord+"　/　"+h.date+" · "+h.record+"　各时间差按取整前秒数计算。"));
+}
+
 function clocks(h){
+  if(h.runs)return runClocks(h);
   const comparison=div("wall-pair",div("",tiny("老师版 · IGS 未完成"),strong(clock(h.wall.teacher))),
     icon("arrow"),div("",tiny("重构版 · "+h.version),strong(clock(h.wall.full))));
   return div("wall-card",comparison,p("历史整例耗时比 "+(h.wall.teacher/h.wall.full).toFixed(2)+"×，仅供参考。后续模块优化未计入整例。","muted"));
@@ -175,7 +270,7 @@ function past(page,data,params,download){
     const u=new URL(href("history"),location.href);
     if(active!=="long")u.searchParams.set("filter",active);
     if(q)u.searchParams.set("search",q);
-    history.replaceState(history.state,"",WorkbenchUI.pageAddress(u));
+    history.replaceState(history.state,"",WorkbenchUI.pageAddress(WorkbenchUI.keepEdition(u)));
     for(const b of tabs.children)b.setAttribute("aria-pressed",String(b.dataset.key===active));
     visible=h.units.filter(r=>filter(r,active)&&(!q||[label(r),r.key,...r.tasks,...r.tasks.map(k=>data.rows[k].label)].some(s=>normalized(s).includes(normalized(q))))).sort(sort);
     total.textContent=visible.length+" 组";
@@ -228,7 +323,7 @@ function benchmarks(page,data,params,download){
   });
   page.append(div("now-tools",strong("重构版优化前后对比"),
     p("同一输入，独立计时。对照组为优化前的重构版。Germline 两组范围有重叠。","muted"),
-    picked?go("查看全部复测","time"):go("查看甘特图","timeline")));
+    picked?go("查看全部复测","time"):go(data.history?.runs?"查看整例甘特图":"查看甘特图","timeline")));
   if(tests.length)page.append(timingTable(tests,true));
   else page.append(message("该任务暂无独立复测记录","点击“查看全部复测”查看已核实的项目。"));
   page.append(tiny("点击模块名查看准确性。节省时间与加速比均按原始秒数计算，显示值分别四舍五入。"));
@@ -288,10 +383,14 @@ async function renderResults(main,params,library,navigate,archive){
   if(task)params.set("task",task.task);
   const mode=Object.hasOwn(tabs,params.get("mode"))?params.get("mode"):"accuracy";
   const download=btn("导出 CSV","secondary",()=>{});
-  const title=tabs[mode];
+  const title=data.history?.runs && mode==="timeline" ? "整例甘特图" :
+    data.history?.runs && mode==="history" ? "两轮整例耗时" : tabs[mode];
   document.title=title;
+  const dates=[...new Set(data.tests.map(t=>t.start_after?.slice(0,10)).filter(Boolean))].sort();
+  const subtitle=mode==="time"&&dates.length ? dates.join("、")+" 独立复测，与整例分开计时" :
+    (mode==="accuracy"?"重构新版与老师版对比　·　":"")+"最近核对 "+data.date;
   const page=div("collection results current",div("between results-title",
-    div("",el("h1","",title),tiny((mode==="accuracy"?"重构新版与老师版对比　·　":"")+"最近核对 "+data.date)),download));
+    div("",el("h1","",title),tiny(subtitle)),download));
   main.replaceChildren(page);
   if(params.has("task")&&!Object.hasOwn(data.rows,params.get("task"))){
     download.hidden=true;
@@ -299,6 +398,7 @@ async function renderResults(main,params,library,navigate,archive){
     return;
   }
   if(mode==="tasks")graph(page,rows,data,params,download,navigate);
+  else if(data.history?.runs&&["history","timeline"].includes(mode))fullRuns(page,data,params,download,mode);
   else if(mode==="history")past(page,data,params,download);
   else if(mode==="time")benchmarks(page,data,params,download);
   else if(mode==="timeline")timeline(page,data,download);

@@ -88,15 +88,50 @@ def export_checks(data):
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["编号", "任务", "名称", "准确性验收", "核对结果", "结论说明", "依赖任务", "计划输出数", "计划版本"])
+    version = data["evidence_version"] if data.get("history", {}).get("runs") else data["version"]
     for key, row in sorted(data["rows"].items(), key=lambda item: item[1]["number"]):
         check = row["comparison"]
         writer.writerow([row["number"], key, row["label"], check["accuracy_verdict"], check["evidence"],
-                         check["detail"], ", ".join(row["parents"]), row["outputs"], data["version"]])
+                         check["detail"], ", ".join(row["parents"]), row["outputs"], version])
     return out.getvalue().encode("utf-8-sig")
 
 
 def encoded(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def validate_run_pair(current, previous):
+    """Keep each wall clock, per-task record and evidence set bound to its own run."""
+    if "runs" not in current.get("history", {}):
+        raise ValueError("The completed run needs its own clocks")
+    h = current["history"]
+    rows, runs = current["rows"], h["runs"]
+    if (not previous or previous["rows"].keys() != rows.keys() or runs.keys() != rows.keys()
+            or previous.get("project") != current.get("project")
+            or h["priorDate"] != previous["history"]["date"] or h["date"] < h["priorDate"]
+            or h["wall"]["prior"] != previous["history"]["wall"]["full"]
+            or h["record"] == h["priorRecord"] or h["reportTask"] not in runs):
+        raise ValueError("The completed runs have different scopes or the wrong baseline")
+
+    def finite(x):
+        return type(x) in (int, float) and math.isfinite(x) and x >= 0
+
+    for key in ("prior", "full"):
+        if not finite(h["wall"][key]) or not h["wall"][key]:
+            raise ValueError("Invalid run duration")
+    for key, row in rows.items():
+        old = previous["rows"][key]
+        if (any(row[field] != old[field] for field in ("task", "number", "parents", "children", "outputs"))
+                or row["comparison"]["execution"] != "SUCCEEDED"
+                or row["verified"] != (row["comparison"]["accuracy_verdict"] == "通过")
+                or h["versions"][key] != h["version"] or not current["evidence_version"].startswith(h["version"])):
+            raise ValueError("Task graph or reviewed evidence does not match its run")
+        t = runs[key]
+        if (not all(finite(t[field]) for field in ("start", "start_before", "after", "before", "wait"))
+                or min(t["before"], t["after"]) <= 0 or t["wait"] > t["start"] + 0.001
+                or t["start"] + t["after"] > h["wall"]["full"] + 0.001
+                or t["start_before"] + t["before"] > h["wall"]["prior"] + 0.001):
+            raise ValueError("Invalid task duration or offset")
 
 
 def validate(bundle):
@@ -112,6 +147,8 @@ def validate(bundle):
         if (row["task"] != key or any(mapped[key].get(k) != v for k, v in row.items())
                 or not set(row["parents"] + row["children"]).issubset(mapped)):
             raise ValueError("Task graph or evidence mismatch")
+    if "previous" in library or "runs" in current.get("history", {}):
+        validate_run_pair(current, library.get("previous"))
     totals = sorted((t["task"], t["before"], t["after"]) for t in current["benchmarks"]["rows"])
     if totals != sorted((t["task"], t["before"], t["after"]) for t in current["tests"]):
         raise ValueError("Benchmark records differ")

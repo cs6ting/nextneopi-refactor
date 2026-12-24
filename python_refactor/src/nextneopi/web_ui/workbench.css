@@ -671,3 +671,40 @@ main h1:focus {outline:none}
   #destinations a {font-size:.945rem;gap:6px;padding-inline:4px}
 }
 @media(max-width:355px) {#destinations .icon {display:none}}
+
+/* Portable run selector and side-by-side wall times. */
+.edition-bar{gap:10px;flex-wrap:wrap}
+.edition-picker{display:inline-flex;padding:4px;background:#edf3f4;border-radius:11px;gap:3px}
+.edition-picker button{padding:7px 14px;line-height:1.35;font-size:.88rem;white-space:nowrap;color:#526874;border-radius:8px;background:transparent;border:1px solid transparent}
+.edition-picker button[aria-pressed=true]{color:var(--accent);font-weight:650;background:white;border-color:#dbe8e6;box-shadow:0 1px 3px #123d3914}
+.edition-picker button:hover{color:var(--accent);background:#f6faf9}
+.run-progress{display:flex;align-items:center;gap:12px;font-variant-numeric:tabular-nums;color:var(--accent);margin-bottom:7px}
+.run-progress strong{font-size:1.3rem;letter-spacing:-.02em}
+.run-progress span{font-size:.94rem}
+.wall-card+.text{display:inline-block;margin-top:12px}
+.run-help{gap:20px;font-size:.92rem}
+.run-help a{white-space:nowrap}
+.run-data{min-width:0}
+.run-table .text{font-weight:550;white-space:normal}
+.run-table .shorter,.run-length{color:var(--accent)}
+.run-table .longer{color:#ae4b19}
+.run-chart .now-gantt svg{height:32px}
+.run-chart .now-gantt small,.run-length strong{display:block;font-variant-numeric:tabular-nums}
+.run-chart .now-labels{position:sticky;top:0}
+.run-chart{max-height:70vh}
+@media(max-width:700px){
+ .edition-picker button{font-size:.8rem;padding:7px 9px}
+ .edition-bar small{font-size:.8rem}
+ .run-help{align-items:flex-start;flex-direction:column;gap:6px}
+ .run-table tr{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+.results .edition-bar{margin-bottom:18px}
+.run-help{margin:15px 0}
+.run-table td small{display:block;color:#976110}
+.run-table .text{padding:0;text-align:left}
+.run-chart .now-labels{z-index:1}
+.run-chart .now-axis small{font-size:.76rem}
+.run-chart .now-gantt div:first-child strong{font-size:.91rem}
+.run-data .now-gantt svg{background:linear-gradient(90deg,#e1eaeb 1px,transparent 1px) 0 0/25% 100%}
+.run-data .now-gantt .run-length small{color:#62788a}
+.history-notes p+p{margin-top:5px}
